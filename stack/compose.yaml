@@ -1,0 +1,206 @@
+# Nod stack for the Unraid Compose UI (Docker -> Compose) on AI-SERVER.
+#
+# This is n8n's deployment/self-host/compose.yaml with these changes only:
+#   - build: lines replaced by images from ghcr.io/teejs (built by .github/workflows/stack-images.yml)
+#   - the Docker gateway script is baked into nod-runtime instead of mounted from disk
+#   - no digest on postgres:17-alpine
+#   - the Caddy (https) service removed: NPM Plus does HTTPS
+#   - named volumes replaced by folders under /mnt/user/appdata/nod
+#   - a one-shot "permissions" service that gives those folders to uid 1000
+#   - port 4310 published on the LAN so NPM Plus can reach it
+#   - analytics, feedback and onboarding email switched off
+#   - settings listed one by one instead of passing the whole .env into the server
+#
+# Paste this file into the stack's compose editor and stack/.env into its env editor.
+
+name: nod
+
+services:
+  # Runs once on every start, then exits. "Exited (0)" is its normal state.
+  permissions:
+    image: busybox:latest
+    restart: 'no'
+    network_mode: none
+    user: root
+    command:
+      - sh
+      - -ec
+      - |
+        for dir in server workspaces workspace-tools browser; do
+          mkdir -p "/nod/$$dir"
+          [ "$$(stat -c %u:%g "/nod/$$dir")" = 1000:1000 ] || chown -R 1000:1000 "/nod/$$dir"
+        done
+        chmod 700 /nod/browser
+    volumes:
+      - /mnt/user/appdata/nod:/nod
+
+  server:
+    image: ghcr.io/teejs/nod-server:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      NOD_ENVIRONMENT: production
+      NOD_HOST: 0.0.0.0
+      PORT: 4310
+      NOD_DATA_ROOT: /var/lib/nod
+      NOD_PUBLIC_URL: ${NOD_PUBLIC_URL:?Set NOD_PUBLIC_URL in the stack env}
+      NOD_AUTH_TOKEN: ${NOD_AUTH_TOKEN:?Set NOD_AUTH_TOKEN in the stack env}
+      NOD_VAULT_KEY: ${NOD_VAULT_KEY:?Set NOD_VAULT_KEY in the stack env}
+      DATABASE_URL: postgresql://nod:${NOD_POSTGRES_PASSWORD:?Set NOD_POSTGRES_PASSWORD in the stack env}@postgres:5432/nod
+      DOCKER_HOST: tcp://runtime:2375
+      WORKSPACE_CONTAINER: nod-workspace-main
+      BROWSER_CONTAINER: nod-browser-main
+      NOD_ANALYTICS_ENABLED: 'false'
+      NOD_FEEDBACK_ENABLED: 'false'
+      NOD_ONBOARDING_EMAIL_URL: ''
+    ports:
+      - '4310:4310'
+    volumes:
+      - /mnt/user/appdata/nod/server:/var/lib/nod
+      - /mnt/user/appdata/nod/workspaces:/var/lib/nod/workspaces
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777,size=256m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 2g
+    networks: [backend, control, outbound]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      runtime:
+        condition: service_started
+      browser:
+        condition: service_healthy
+      workspace:
+        condition: service_started
+    healthcheck:
+      test: ['CMD', 'node', '/app/healthcheck.mjs']
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 60s
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nod
+      POSTGRES_PASSWORD: ${NOD_POSTGRES_PASSWORD:?Set NOD_POSTGRES_PASSWORD in the stack env}
+      POSTGRES_DB: nod
+    volumes:
+      - /mnt/user/appdata/nod/postgres:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nod -d nod']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Holds the Docker socket. n8n's docker-proxy.mjs only lets the server run
+  # commands inside the two containers named below; everything else is refused.
+  runtime:
+    image: ghcr.io/teejs/nod-runtime:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      WORKSPACE_CONTAINER: nod-workspace-main
+      BROWSER_CONTAINER: nod-browser-main
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [control]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+
+  browser:
+    image: ghcr.io/teejs/nod-browser:latest
+    container_name: nod-browser-main
+    hostname: nod-browser
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    pids_limit: 1024
+    mem_limit: 3g
+    shm_size: 512m
+    volumes:
+      - /mnt/user/appdata/nod/browser:/data
+    tmpfs:
+      - /tmp:size=512m
+      - /home/node:uid=1000,gid=1000,mode=700,size=256m
+    networks: [browser]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          'const s=require("node:net").connect("/data/control.sock");s.on("connect",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1))',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  workspace:
+    image: ghcr.io/teejs/nod-workspace:latest
+    container_name: nod-workspace-main
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 2g
+    volumes:
+      - /mnt/user/appdata/nod/workspaces:/workspace
+      - /mnt/user/appdata/nod/workspace-tools:/home/node
+    network_mode: service:workspace-network
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      workspace-network:
+        condition: service_healthy
+        restart: true
+    command: ['sleep', 'infinity']
+
+  # Firewall for the workspace: public internet only, no LAN or other containers.
+  workspace-network:
+    image: ghcr.io/teejs/nod-workspace:latest
+    dns: [1.1.1.1, 8.8.8.8]
+    user: root
+    restart: unless-stopped
+    init: true
+    entrypoint: /usr/local/bin/nod-workspace-network
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    pids_limit: 32
+    mem_limit: 64m
+    networks: [workspace]
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/tmp/network-ready']
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+networks:
+  backend:
+    internal: true
+  control:
+    internal: true
+  outbound:
+  browser:
+  workspace:

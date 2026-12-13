@@ -1,0 +1,129 @@
+name: Stack images
+
+# TeeJS addition (not part of n8n-io/nod). Builds n8n's own self-host images,
+# unchanged, from the latest upstream release tag and pushes them to
+# ghcr.io/teejs/nod-* as :latest, for the Compose stack in stack/compose.yaml.
+# The source is checked out from n8n-io/nod directly, so a build never depends
+# on this fork being synced.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag (nod-vX.Y.Z). Empty = latest release.
+        required: false
+      force:
+        description: Rebuild even if this version is already published.
+        type: boolean
+        default: false
+  schedule:
+    # Daily: build a new upstream release, if there is one.
+    - cron: '17 8 * * *'
+    # Weekly: rebuild the current release so Debian packages pick up fixes.
+    - cron: '37 9 * * 1'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stack-images.yml']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: stack-images
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/teejs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Resolve upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' || github.event.schedule == '37 9 * * 1' }}
+        run: |
+          set -euo pipefail
+          tag=${INPUT_TAG:-$(gh api repos/n8n-io/nod/releases/latest --jq .tag_name)}
+          case $tag in nod-v[0-9]*) ;; *) echo "Unexpected tag: $tag" >&2; exit 1 ;; esac
+          version=${tag#nod-v}
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "revision=$(gh api "repos/n8n-io/nod/commits/$tag" --jq .sha)"
+            echo "refresh=$(date -u +%F)"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != true ] && docker manifest inspect "$REGISTRY/nod-server:$version" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Nod $version is already published. Nothing to do."
+          fi
+
+      - name: Check out n8n-io/nod at the release
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: n8n-io/nod
+          ref: ${{ steps.release.outputs.tag }}
+          path: upstream
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.release.outputs.skip != 'true'
+
+      - uses: docker/login-action@v3
+        if: steps.release.outputs.skip != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        if: steps.release.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          REVISION: ${{ steps.release.outputs.revision }}
+          REFRESH: ${{ steps.release.outputs.refresh }}
+        run: |
+          set -euo pipefail
+          # Docker v2 manifests without attestations, so Unraid's update check can read them.
+          publish() { # <image name> <docker buildx build args...>
+            local name=$1; shift
+            docker buildx build \
+              --platform linux/amd64 \
+              --provenance=false --sbom=false \
+              --output type=image,push=true,oci-mediatypes=false \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$REVISION" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              --label "org.opencontainers.image.description=Nod $VERSION built unchanged from n8n-io/nod@$REVISION" \
+              -t "$REGISTRY/$name:latest" -t "$REGISTRY/$name:$VERSION" \
+              "$@"
+          }
+
+          # n8n's three images, exactly as deployment/self-host/compose.yaml builds them.
+          publish nod-server -f upstream/deployment/self-host/Dockerfile upstream
+          publish nod-browser --build-arg "NOD_RUNTIME_REFRESH=$REFRESH" -f upstream/Dockerfile.browser upstream
+          publish nod-workspace --build-arg "NOD_RUNTIME_REFRESH=$REFRESH" -f upstream/Dockerfile.workspace upstream
+
+          # The Docker gateway: n8n runs docker-proxy.mjs on a stock Node image with the
+          # script mounted from disk. Here the script is baked in, on the same Node image
+          # n8n names for that service (their choice of version, without the digest).
+          base=$(awk '/^  runtime:/{found=1} found && /^    image:/{print $2; exit}' upstream/deployment/self-host/compose.yaml)
+          base=${base%%@*}
+          case $base in node:*) ;; *) echo "Unexpected runtime base image: '$base'" >&2; exit 1 ;; esac
+          printf '%s\n' \
+            'ARG BASE' \
+            'FROM ${BASE}' \
+            'COPY docker-proxy.mjs /app/docker-proxy.mjs' \
+            'RUN chmod 0755 /app && chmod 0444 /app/docker-proxy.mjs' \
+            'CMD ["node", "/app/docker-proxy.mjs"]' \
+            | publish nod-runtime --pull --build-arg "BASE=$base" -f - upstream/deployment/self-host
+
+      - name: Summary
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          echo "Published Nod ${{ steps.release.outputs.version }} (n8n-io/nod@${{ steps.release.outputs.revision }}) to $REGISTRY/nod-{server,browser,workspace,runtime}:latest" >> "$GITHUB_STEP_SUMMARY"
