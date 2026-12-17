@@ -2,6 +2,8 @@
 #
 # This is n8n's deployment/self-host/compose.yaml with these changes only:
 #   - build: lines replaced by images from ghcr.io/teejs (built by .github/workflows/stack-images.yml)
+#   - the server image includes Claude Code (stack/claude-code.patch); its login is kept in
+#     /mnt/user/appdata/nod/server-home. Sign in once: docker exec -it <server container> claude auth login
 #   - the Docker gateway script is baked into nod-runtime instead of mounted from disk
 #   - no digest on postgres:17-alpine
 #   - the Caddy (https) service removed: NPM Plus does HTTPS
@@ -26,7 +28,7 @@ services:
       - sh
       - -ec
       - |
-        for dir in server workspaces workspace-tools browser; do
+        for dir in server server-home workspaces workspace-tools browser; do
           mkdir -p "/nod/$$dir"
           [ "$$(stat -c %u:%g "/nod/$$dir")" = 1000:1000 ] || chown -R 1000:1000 "/nod/$$dir"
         done
@@ -59,6 +61,7 @@ services:
     volumes:
       - /mnt/user/appdata/nod/server:/var/lib/nod
       - /mnt/user/appdata/nod/workspaces:/var/lib/nod/workspaces
+      - /mnt/user/appdata/nod/server-home:/home/node
     tmpfs:
       - /tmp:uid=1000,gid=1000,mode=1777,size=256m
     read_only: true

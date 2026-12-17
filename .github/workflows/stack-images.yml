@@ -1,8 +1,10 @@
 name: Stack images
 
-# TeeJS addition (not part of n8n-io/nod). Builds n8n's own self-host images,
-# unchanged, from the latest upstream release tag and pushes them to
-# ghcr.io/teejs/nod-* as :latest, for the Compose stack in stack/compose.yaml.
+# TeeJS addition (not part of n8n-io/nod). Builds n8n's own self-host images
+# from the latest upstream release tag, plus stack/claude-code.patch (Claude Code
+# sign-in on the server), and pushes them to ghcr.io/teejs/nod-* as :latest, for
+# the Compose stack in stack/compose.yaml. If a new release no longer accepts the
+# patch, the build fails at "Apply the Claude Code patch" instead of publishing.
 # The source is checked out from n8n-io/nod directly, so a build never depends
 # on this fork being synced.
 on:
@@ -22,7 +24,7 @@ on:
     - cron: '37 9 * * 1'
   push:
     branches: [main]
-    paths: ['.github/workflows/stack-images.yml']
+    paths: ['.github/workflows/stack-images.yml', 'stack/claude-code.patch']
 
 permissions:
   contents: read
@@ -70,6 +72,20 @@ jobs:
           ref: ${{ steps.release.outputs.tag }}
           path: upstream
 
+      - name: Check out this repository's patch
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          sparse-checkout: stack
+
+      - name: Apply the Claude Code patch
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git -C upstream apply --check ../fork/stack/claude-code.patch || { echo "stack/claude-code.patch no longer applies to ${{ steps.release.outputs.tag }}. Regenerate it against that release." >&2; exit 1; }
+          git -C upstream apply ../fork/stack/claude-code.patch
+
       - uses: docker/setup-buildx-action@v3
         if: steps.release.outputs.skip != 'true'
 
@@ -99,7 +115,7 @@ jobs:
               --label "org.opencontainers.image.version=$VERSION" \
               --label "org.opencontainers.image.revision=$REVISION" \
               --label "org.opencontainers.image.licenses=Apache-2.0" \
-              --label "org.opencontainers.image.description=Nod $VERSION built unchanged from n8n-io/nod@$REVISION" \
+              --label "org.opencontainers.image.description=Nod $VERSION built from n8n-io/nod@$REVISION with stack/claude-code.patch" \
               -t "$REGISTRY/$name:latest" -t "$REGISTRY/$name:$VERSION" \
               "$@"
           }

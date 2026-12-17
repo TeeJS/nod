@@ -29,7 +29,7 @@ Run Nod (n8n's personal assistant) on AI-SERVER (192.168.1.95) as one Docker Com
 - **Port:** 4310 on AI-SERVER. **DECIDED — T.J., 2026-12-13.** (He checked it is free.)
 - **Public address:** `https://nod.schmitzplex.com`, set as `NOD_PUBLIC_URL`. **DECIDED — T.J., 2026-12-13.** T.J. sets up the NPM Plus proxy host himself once the rest is done; it is not Claude's step.
 - **Repo:** `TeeJS/nod`, T.J.'s existing public fork of n8n-io/nod (made 2026-12-13, identical to n8n's `main` when checked). Local clone at `D:\Github\nod`. Public GHCR packages so Unraid pulls without a login. **DECIDED — T.J., 2026-12-13.**
-- **Data:** bind mounts under `/mnt/user/appdata/nod/` (postgres, server, workspaces, workspace-tools, browser). A one-shot `permissions` service in the stack sets folder ownership to uid 1000 on each start, so no terminal step is needed. **DECIDED — T.J., 2026-12-13.**
+- **Data:** bind mounts under `/mnt/user/appdata/nod/` (postgres, server, server-home, workspaces, workspace-tools, browser). A one-shot `permissions` service in the stack sets folder ownership to uid 1000 on each start, so no terminal step is needed. **DECIDED — T.J., 2026-12-13.**
 - **Backups:** repo files are covered by git. T.J. handles appdata backups himself; they are not part of this charter. **DECIDED — T.J., 2026-12-13.**
 
 ## 5. How will we verify it is done?
