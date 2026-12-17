@@ -1,0 +1,120 @@
+diff --git a/deployment/self-host/Dockerfile b/deployment/self-host/Dockerfile
+index 1e63f156..b87297d6 100644
+--- a/deployment/self-host/Dockerfile
++++ b/deployment/self-host/Dockerfile
+@@ -27,7 +27,9 @@ RUN pnpm exec vite build && rm -r src/web
+ 
+ FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+ RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 && apt-get install -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -y --no-install-recommends ca-certificates \
+-    && rm -rf /var/lib/apt/lists/*
++    && rm -rf /var/lib/apt/lists/* \
++    && npm install -g @anthropic-ai/claude-code \
++    && npm cache clean --force
+ WORKDIR /app
+ COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+ COPY --from=build --chown=node:node /app/package.json ./
+diff --git a/src/server/composition.ts b/src/server/composition.ts
+index f3a0f414..b9c63510 100644
+--- a/src/server/composition.ts
++++ b/src/server/composition.ts
+@@ -580,7 +580,6 @@ export function createDefaultAdapters(
+     keyStore,
+     backend: lazyPiModelBackend(),
+     origin: publicOrigin,
+-    desktop: desktopMode,
+     bootstrap,
+     changed: refresh,
+   });
+diff --git a/src/server/models.ts b/src/server/models.ts
+index ec28af32..152c1569 100644
+--- a/src/server/models.ts
++++ b/src/server/models.ts
+@@ -381,7 +381,6 @@ export function createModelService(options: {
+   keyStore: CredentialKeyStore;
+   backend: ModelBackend;
+   origin: string;
+-  desktop?: boolean;
+   bootstrap?: {
+     provider: ModelProvider;
+     model?: string;
+@@ -1286,10 +1285,6 @@ export function createModelService(options: {
+   }
+   async function begin(provider: SignInModelProvider, connectionId?: string) {
+     if (closed) throw new ConnectionError('Model connections have stopped.');
+-    if (provider === 'anthropic' && !options.desktop)
+-      throw new ConnectionError(
+-        'Claude plan sign-in is available only in the Nod desktop app, on the computer with Claude Code.',
+-      );
+     await checkStorage();
+     const saved = await store.read();
+     await reload();
+diff --git a/src/web/components/models.tsx b/src/web/components/models.tsx
+index 255af4ee..d7aa64b2 100644
+--- a/src/web/components/models.tsx
++++ b/src/web/components/models.tsx
+@@ -76,7 +76,6 @@ import { usePageData } from '../hooks/use-page-data';
+ import { SearchPicker } from './search-picker';
+ import { Tooltip } from './tooltip';
+ import { useSettingsDraft } from './settings-drafts';
+-import { desktopRuntimeAvailable } from '../lib/desktop';
+ import {
+   AlertDialog,
+   Button,
+@@ -153,11 +152,7 @@ function serverSetting(provider: ModelProvider) {
+ }
+ 
+ function offersSignIn(provider: ModelProvider) {
+-  return (
+-    provider === 'openai' ||
+-    provider === 'openrouter' ||
+-    (provider === 'anthropic' && desktopRuntimeAvailable())
+-  );
++  return provider === 'openai' || provider === 'openrouter' || provider === 'anthropic';
+ }
+ 
+ export function ModelProviderLogo({
+@@ -244,9 +239,7 @@ function providerDescription(provider: ModelProvider) {
+     case 'openai':
+       return 'ChatGPT Plus or Pro plan, or an API key';
+     case 'anthropic':
+-      return offersSignIn('anthropic')
+-        ? 'Claude Pro or Max plan through Claude Code, or an API key'
+-        : 'Claude with an Anthropic API key';
++      return 'Claude Pro or Max plan through Claude Code, or an API key';
+     case 'google':
+       return 'Gemini with an AI Studio key · Free tier available';
+     case 'openrouter':
+diff --git a/src/web/pages/onboarding/steps/brain.tsx b/src/web/pages/onboarding/steps/brain.tsx
+index f0a337cb..537d8973 100644
+--- a/src/web/pages/onboarding/steps/brain.tsx
++++ b/src/web/pages/onboarding/steps/brain.tsx
+@@ -48,7 +48,6 @@ import { pageDataCache } from '../../../lib/page-data-cache';
+ import type { StepProps } from '..';
+ import { Rise } from '../../../components/motion';
+ import { Bubble, Footer, Messages, useReveal, type RevealStep } from '../motion';
+-import { desktopRuntimeAvailable } from '../../../lib/desktop';
+ 
+ const sequence: RevealStep[] = [{ typing: 450 }, { wait: 200 }, { wait: 300 }];
+ 
+@@ -82,11 +81,7 @@ const checkWaitMs = 20_000;
+ type View = keyof typeof depth;
+ 
+ function signsIn(provider: ModelProvider): provider is SignInProvider {
+-  return (
+-    provider === 'openai' ||
+-    (provider === 'anthropic' && desktopRuntimeAvailable()) ||
+-    provider === 'openrouter'
+-  );
++  return provider === 'openai' || provider === 'anthropic' || provider === 'openrouter';
+ }
+ 
+ function ownerChooses(source: ModelConnection) {
+@@ -503,7 +498,7 @@ function SignInFirst({ c, provider }: { c: Connect; provider: SignInProvider })
+           {provider === 'openai'
+             ? 'Uses your ChatGPT Plus or Pro plan.'
+             : provider === 'anthropic'
+-              ? 'Uses your Claude Pro or Max plan through Claude Code on this computer.'
++              ? 'Uses your Claude Pro or Max plan through Claude Code on the computer running Nod.'
+               : 'Creates a key for me and uses your OpenRouter credits.'}
+         </p>
+       </div>
