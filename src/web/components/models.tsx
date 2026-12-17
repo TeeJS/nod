@@ -76,7 +76,6 @@ import { usePageData } from '../hooks/use-page-data';
 import { SearchPicker } from './search-picker';
 import { Tooltip } from './tooltip';
 import { useSettingsDraft } from './settings-drafts';
-import { desktopRuntimeAvailable } from '../lib/desktop';
 import {
   AlertDialog,
   Button,
@@ -153,11 +152,7 @@ function serverSetting(provider: ModelProvider) {
 }
 
 function offersSignIn(provider: ModelProvider) {
-  return (
-    provider === 'openai' ||
-    provider === 'openrouter' ||
-    (provider === 'anthropic' && desktopRuntimeAvailable())
-  );
+  return provider === 'openai' || provider === 'openrouter' || provider === 'anthropic';
 }
 
 export function ModelProviderLogo({
@@ -239,9 +234,7 @@ function providerDescription(provider: ModelProvider) {
     case 'openai':
       return 'ChatGPT Plus or Pro plan, or an API key';
     case 'anthropic':
-      return offersSignIn('anthropic')
-        ? 'Claude Pro or Max plan through Claude Code, or an API key'
-        : 'Claude with an Anthropic API key';
+      return 'Claude Pro or Max plan through Claude Code, or an API key';
     case 'google':
       return 'Gemini with an AI Studio key · Argon requires paid access';
     case 'openrouter':
