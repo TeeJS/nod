@@ -579,7 +579,6 @@ export function createDefaultAdapters(
     keyStore,
     backend: lazyPiModelBackend(),
     origin: publicOrigin,
-    desktop: desktopMode,
     bootstrap,
     changed: refresh,
   });

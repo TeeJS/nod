@@ -27,6 +27,7 @@ services:
     volumes:
       - server-data:/var/lib/nod
       - workspace-data:/var/lib/nod/workspaces
+      - server-home:/home/node
     tmpfs:
       - /tmp:uid=1000,gid=1000,mode=1777,size=256m
     read_only: true
@@ -213,6 +214,7 @@ networks:
 
 volumes:
   server-data:
+  server-home:
   postgres-data:
   workspace-data:
   workspace-tools:

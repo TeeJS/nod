@@ -48,7 +48,6 @@ import { pageDataCache } from '../../../lib/page-data-cache';
 import type { StepProps } from '..';
 import { Rise } from '../../../components/motion';
 import { Bubble, Footer, Messages, useReveal, type RevealStep } from '../motion';
-import { desktopRuntimeAvailable } from '../../../lib/desktop';
 
 const sequence: RevealStep[] = [{ typing: 450 }, { wait: 200 }, { wait: 300 }];
 
@@ -82,11 +81,7 @@ const checkWaitMs = 20_000;
 type View = keyof typeof depth;
 
 function signsIn(provider: ModelProvider): provider is SignInProvider {
-  return (
-    provider === 'openai' ||
-    (provider === 'anthropic' && desktopRuntimeAvailable()) ||
-    provider === 'openrouter'
-  );
+  return provider === 'openai' || provider === 'anthropic' || provider === 'openrouter';
 }
 
 function ownerChooses(source: ModelConnection) {
@@ -503,7 +498,7 @@ function SignInFirst({ c, provider }: { c: Connect; provider: SignInProvider }) 
           {provider === 'openai'
             ? 'Uses your ChatGPT Plus or Pro plan.'
             : provider === 'anthropic'
-              ? 'Uses your Claude Pro or Max plan through Claude Code on this computer.'
+              ? 'Uses your Claude Pro or Max plan through Claude Code on the computer running Nod.'
               : 'Creates a key for me and uses your OpenRouter credits.'}
         </p>
       </div>
