@@ -1,4 +1,5 @@
 import { lightestEffort, type ModelSelection } from '../src/shared/models.ts';
+import { defaultEffort } from '../src/shared/model-defaults.ts';
 import type { Context, UserMessage } from '@earendil-works/pi-ai';
 import { ModelAuthError, type ModelAccess } from '../src/ports/models.ts';
 import { createPiModelBackend, createPiModelRuntime } from '../src/providers/pi/models.ts';
@@ -41,6 +42,7 @@ import { applyOpenRouterReportedCost } from '@earendil-works/pi-ai/utils/openrou
 import {
   appConfirmation,
   ContextLimitError,
+  InvalidToolCallsError,
   ModelRequestError,
   PreparationLimitError,
   type AgentEvent,
@@ -3925,6 +3927,119 @@ test('a paused turn cannot start a subagent still preparing and failed children 
   }
 });
 
+test('sibling Pi sessions share the initial context and keep separate briefs and folders', async (t) => {
+  const { bodies, url, close } = await contextRecoveryServer();
+  t.after(close);
+  const access = smallContextAccess('compatible', 'fixture-context', 131_072);
+  access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+  access.definition.spec = { ...access.definition.spec, baseUrl: url };
+  const directory = await mkdtemp(join(tmpdir(), 'nod-pi-helpers-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pi = createPiAgent({
+    provider: 'compatible',
+    sessionRoot: directory,
+    resolve: async () => access,
+  });
+  const paths = new Map<string, string>();
+  const runtime = createAgentRuntime({
+    agent: {
+      open: async (input) => {
+        if (input.ephemeral) {
+          const child = await pi.open(input);
+          return {
+            ...child,
+            prompt: async (text, images) => {
+              paths.set(text, input.workspace.path);
+              await child.prompt(text, images);
+            },
+          };
+        }
+        return {
+          resumed: false,
+          abort() {},
+          dispose() {},
+          prompt: async () => {
+            const delegate = input.tools.find((tool) => tool.name === 'delegate')!;
+            await Promise.all(
+              ['first-brief', 'second-brief'].map((instruction) =>
+                delegate.execute({ title: 'Read', instruction }),
+              ),
+            );
+          },
+        };
+      },
+      dispose: () => pi.dispose(),
+    },
+    computer: fakeComputer(),
+    workspace: fakeWorkspace(),
+  });
+  t.after(() => runtime.dispose());
+  await runtime.runTurn({ ...context(directory), memory: 'Synthetic shared memory.' });
+  assert.equal(bodies.length, 2);
+  const [a, b] = bodies;
+  assert.deepEqual(a.tools, b.tools);
+  assert.deepEqual(a.messages.slice(0, -1), b.messages.slice(0, -1));
+  assert.ok(JSON.stringify(a.messages.slice(0, -1)).includes('Synthetic shared memory.'));
+  assert.equal(new Set(paths.values()).size, 2);
+  for (const [text, path] of paths) {
+    const requests = bodies.filter(({ messages }) => JSON.stringify(messages).includes(path));
+    assert.equal(requests.length, 1);
+    assert.ok(
+      JSON.stringify(requests[0].messages.at(-1)).includes(JSON.stringify(text).slice(1, -1)),
+    );
+  }
+});
+
+test('providers receive the helper instructions and shared owner context before the private brief', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-pi-helper-cache-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const requests: Array<Record<string, any>> = [];
+  t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({ error: { message: 'Synthetic stop' } }, { status: 422 });
+  });
+  const ownerContext = 'Synthetic owner context.';
+  const systemPrompt = 'Synthetic shared instructions.';
+  for (const [provider, id] of [
+    ['openai', 'gpt-6.2-sol'],
+    ['anthropic', 'claude-opus-5-5'],
+  ] as const) {
+    const credentials = await access(provider, id);
+    const agent = createPiAgent({
+      provider,
+      sessionRoot: directory,
+      resolve: async () => credentials,
+    });
+    t.after(() => agent.dispose());
+    const session = await agent.open({
+      ...fakeExecution(randomUUID()),
+      ...sandbox,
+      ephemeral: true,
+      systemPrompt,
+      ownerContext,
+      tools: [],
+      shouldStop: () => false,
+      onEvent() {},
+    });
+    t.after(() => session.dispose());
+    await session.prompt('Synthetic private brief.', []);
+    const body = requests.shift()!;
+    const messages = body.input ?? body.messages;
+    const at = messages.findIndex((message: any) => message.role === 'user');
+    const instructions = JSON.stringify(body.system ?? messages.slice(0, at));
+    assert.ok(instructions.includes(systemPrompt));
+    assert.ok(!instructions.includes(sandbox.workspace.path));
+    const first = messages[at].content[0];
+    assert.equal(first.text, ownerContext);
+    assert.equal(messages[at + 1].content[0].text, 'Synthetic private brief.');
+    if (provider === 'openai') assert.equal(first.prompt_cache_breakpoint.mode, 'explicit');
+    else {
+      assert.equal(first.cache_control.type, 'ephemeral');
+      assert.ok(JSON.stringify(body).split('"cache_control"').length - 1 <= 4);
+    }
+  }
+});
+
 test('a subagent returns partial findings when capped at its step limit', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-delegate-cap-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -3951,7 +4066,17 @@ test('a subagent returns partial findings when capped at its step limit', async 
             for (let step = 1; step <= 6; step++) {
               await browser.execute({ action: 'open', url: `https://example.com/step-${step}` });
               assert.equal(input.shouldStop([{ name: 'browser' }]), false);
+              assert.equal(
+                (await input.nextMessages?.({ ending: false }))?.length,
+                step === 6 ? 1 : 0,
+              );
             }
+            await assert.rejects(
+              input.runTool('bash', {}, async () =>
+                assert.fail('The command ran after the limit.'),
+              ),
+              /No tool steps are left/,
+            );
             await assert.rejects(
               browser.execute({ action: 'open', url: 'https://example.com/step-7' }),
               /No tool steps are left/,
@@ -4114,7 +4239,7 @@ test('decision routing uses the selected connection and never sends subscription
   assert.equal(reads, count);
   assert.deepEqual(requests, [
     { url: 'https://eu.api.openai.com/v1/decisions', key: 'Bearer fixture-owner-one-key' },
-    { url: 'https://openrouter.ai/api/alpha/decisions', key: 'Bearer fixture-owner-two-key' },
+    { url: 'https://openrouter.ai/api/v1/decisions', key: 'Bearer fixture-owner-two-key' },
     { url: 'https://api.openai.com/v1/decisions', key: 'Bearer fixture-rotated-key' },
   ]);
   const overridden = createDefaultAdapters({
@@ -4154,7 +4279,7 @@ test('trust mode selects available Jev, Decider and OpenAI before the small LLM'
         data: catalog.map((id) => ({
           id,
           architecture: { input_modalities: ['text'], output_modalities: ['decisions'] },
-          endpoints: ['/api/alpha/decisions'],
+          endpoints: ['/api/v1/decisions'],
         })),
       });
     }
@@ -5708,11 +5833,7 @@ test('each model call yields one chat-format trace without image data', async ()
     ['The per-day endpoint returned too many requests. (HTTP 429)', 'rate_limit'],
     ['The free-tier model connection failed.', 'connection'],
     ['Unknown parameter: daily.', 'unknown'],
-    [
-      'Automatic preparation stopped because this model has no cost estimate.',
-      'model_config',
-      'prepare',
-    ],
+    ['Proactive work stopped because this model has no cost estimate.', 'model_config', 'prepare'],
     ['The selected model connection is unavailable.', 'model_config', 'prepare'],
     ['The provider gave no reason. (HTTP 402)', 'billing'],
     ['The request contains 401 tokens.', 'unknown'],
@@ -6144,7 +6265,7 @@ test('agent and curator traces share analytics IDs across parallel turns and sep
               },
             });
           },
-          ids,
+          { traceIds: ids },
         ),
       );
     }),
@@ -6705,6 +6826,7 @@ test('an idle chat on a paid model compacts once its prompt cache has lapsed, ke
 });
 
 test('owner context stays out of the system prompt and compaction summaries and is added only when it changes', async (t) => {
+  const { firstInstruction } = await import('../src/runtime/prompt.ts');
   const { createServer } = await import('node:http');
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const chunk = (value: object) => `data: ${JSON.stringify(value)}\n\n`;
@@ -6793,7 +6915,15 @@ test('owner context stays out of the system prompt and compaction summaries and 
       onEvent: () => {},
     });
     await session.prompt(
-      `Synthetic request ${index}: ${'filler words '.repeat(index === 5 ? 1000 : 200)}`,
+      firstInstruction(
+        {
+          ...context('/fixture'),
+          prompt: `${index === 1 ? 'Never share the pickup address. ' : ''}Synthetic request ${index}: ${'filler words '.repeat(index === 5 ? 1000 : 200)}`,
+          promptFrom: 'owner',
+        },
+        false,
+        new Set(),
+      ),
       [],
     );
     await session.dispose();
@@ -6838,6 +6968,7 @@ test('owner context stays out of the system prompt and compaction summaries and 
       JSON.stringify(six.messages).lastIndexOf('Synthetic request 6'),
   );
   assert.ok(!JSON.stringify(six).includes('Jordi Fixture'));
+  assert.match(JSON.stringify(six.messages), /- decision: owner: Never share the pickup address/);
   const seven = await turn(owner('Private fixture preferences. '.repeat(8000)), 7);
   assert.ok(JSON.stringify(seven).includes('workspaceFile'));
   assert.ok(!JSON.stringify(recorded).includes('Private fixture preferences.'));
@@ -7273,6 +7404,75 @@ test('Pi recovers a text companion overflow under an audio model selection', asy
         event.usage.status === 'succeeded',
     ),
   );
+});
+
+test('a long saved summary reaches the next compaction whole, so the goals and rules at its start survive', async (t) => {
+  const saved = `## Goal\nSynthetic goal\n\n## Constraints & Preferences\n- Never email Jordan.\n\n## Progress\n${'- [x] Filed a synthetic item\n'.repeat(1_000)}`;
+  const priors: string[] = [];
+  const server = createServer((request, response) => {
+    const parts: Buffer[] = [];
+    request.on('data', (part) => parts.push(part));
+    request.on('end', () => {
+      const body = Buffer.concat(parts).toString();
+      const text = (JSON.parse(body).messages as Array<{ content: unknown }>)
+        .map(({ content }) =>
+          typeof content === 'string'
+            ? content
+            : (content as Array<{ text?: string }>).map((part) => part.text ?? '').join('\n'),
+        )
+        .join('\n');
+      const compacting = text.includes('<conversation>');
+      const prior = /<previous-summary>\n([\s\S]*?)\n<\/previous-summary>/.exec(text)?.[1];
+      if (compacting && prior) priors.push(prior);
+      const tokens = Math.ceil(body.length / 4);
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(
+        `data: ${JSON.stringify({
+          id: 'long-summary',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: compacting ? saved : 'Synthetic answer' },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: tokens, completion_tokens: 2, total_tokens: tokens + 2 },
+        })}\n\ndata: [DONE]\n\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/v1`;
+  const access = smallContextAccess('compatible', 'fixture-large', 300_000);
+  access.read = async () => ({ type: 'endpoint', url });
+  access.definition.spec = { ...access.definition.spec, baseUrl: url };
+  const directory = await mkdtemp(join(tmpdir(), 'nod-pi-long-summary-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agent = createPiAgent({
+    provider: 'compatible',
+    sessionRoot: directory,
+    resolve: async () => access,
+  });
+  t.after(() => agent.dispose());
+  const execution = fakeExecution(randomUUID());
+  for (let turn = 0; turn < 16 && !priors.length; turn++) {
+    const session = await agent.open({
+      ...execution,
+      restricted: true,
+      systemPrompt: 'Synthetic instructions',
+      workspace: recordingWorkspace().workspace,
+      runTool: async (_name, _params, run) => run(),
+      tools: [],
+      shouldStop: () => false,
+      onEvent: () => {},
+    });
+    await session.prompt(`Turn ${turn}: ${'filler words '.repeat(9_000)}`, []);
+    await session.dispose();
+  }
+
+  assert.equal(priors.length, 1);
+  assert.ok(priors[0]!.startsWith(saved.trim()));
 });
 
 test('a provider-reported mid-turn context overflow compacts without repeating tools', async (t) => {
@@ -7896,6 +8096,96 @@ test('large tool results stay in workspace after a completed turn', async (t) =>
   assert.ok(sent.includes(earlier));
   assert.ok(sent.includes('workspaceFile'));
   assert.ok(!sent.includes('新'.repeat(30_000)));
+});
+
+test('Pi runs and saves every read but sends one full copy per visible result', async (t) => {
+  const { untrustedBlock, untrustedParts } = await import('../src/shared/untrusted.ts');
+  const query = { query: 'fixture', scope: ['first', 'second'] };
+  const search = (args = query) => ({ name: 'apps', args: { action: 'SEARCH_TOOLS', args } });
+  const action = { name: 'apps', args: { action: 'CREATE_DRAFT', args: query } };
+  const actions = [
+    search(),
+    search({ scope: query.scope, query: query.query }),
+    search(),
+    search(),
+    search({ ...query, scope: query.scope.toReversed() }),
+    action,
+    action,
+    search(),
+  ];
+  const { bodies, url, close } = await contextRecoveryServer(
+    0,
+    1,
+    -1,
+    false,
+    undefined,
+    actions,
+    true,
+  );
+  t.after(close);
+  const access = smallContextAccess('compatible', 'fixture-context', 131_072);
+  access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+  access.definition.spec = { ...access.definition.spec, baseUrl: url };
+  const directory = await mkdtemp(join(tmpdir(), 'nod-pi-reads-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agent = createPiAgent({
+    provider: 'compatible',
+    sessionRoot: directory,
+    resolve: async () => access,
+  });
+  t.after(() => agent.dispose());
+  const execution = fakeExecution(randomUUID());
+  const first = untrustedBlock('apps', 'First record. '.repeat(800));
+  const changed = untrustedBlock('apps', 'Updated record. '.repeat(800));
+  const returned: string[] = [];
+  const session = await agent.open({
+    ...execution,
+    ...sandbox,
+    restricted: true,
+    systemPrompt: 'Inspect synthetic records.',
+    tools: [
+      {
+        name: 'apps',
+        description: 'Use the synthetic app.',
+        parameters: Type.Object({ action: Type.String(), args: Type.Any() }),
+        execute: async () => {
+          const text = returned.length < 2 ? first : changed;
+          returned.push(text);
+          return { content: [{ type: 'text', text }] };
+        },
+      },
+    ],
+    shouldStop: () => false,
+    onEvent() {},
+  });
+  await session.prompt('Review the records.', []);
+  await session.dispose();
+  assert.equal(returned.length, actions.length);
+  const saved = await readPiSessionEntries({
+    threadId: execution.threadId,
+    sessionRoot: directory,
+  });
+  const history = saved.flatMap((entry) => (entry.type === 'message' ? [entry.message] : []));
+  const reads = history.filter((message) => message.role === 'toolResult');
+  assert.deepEqual(
+    reads.map((message) => message.content),
+    returned.map((text) => [{ type: 'text', text }]),
+  );
+  const { toolResultView } = await import('../src/providers/pi/context.ts');
+  const rest = history.slice(history.indexOf(reads[0]) + 1);
+  const restored = toolResultView(rest, 0).find((message) => message.role === 'toolResult');
+  assert.deepEqual(restored, reads[1]);
+  const sent = bodies.at(-1)!.messages as { role: string; content: string }[];
+  const results = sent.filter(({ role }) => role === 'tool').map(({ content }) => content);
+  assert.equal(results.length, actions.length);
+  for (const [index, result] of results.entries()) {
+    if (index === 1 || index === 3) {
+      assert.ok(result.length < 500);
+      assert.ok(result.startsWith(untrustedParts('apps').open));
+      assert.ok(result.endsWith(untrustedParts('apps').close));
+    } else assert.equal(result, returned[index]);
+  }
+  for (const { messages } of bodies) assert.deepEqual(sent.slice(0, messages.length), messages);
 });
 
 test('a long turn extends the previous request unchanged until Pi compacts, so provider prompt caches keep hitting', async (t) => {
@@ -8536,6 +8826,85 @@ test('inactive deferred tool schemas do not block a small-window pending request
   );
 });
 
+test('tool results stay visible when the context has no room left', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-pi-no-room-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const window = 131_072;
+  const access = smallContextAccess('compatible', 'fixture-full', window);
+  const calls: string[] = [];
+  const agent = createPiAgent({
+    provider: 'compatible',
+    sessionRoot: directory,
+    resolve: async () => access,
+    createSession: async (options) => {
+      const result = await createAgentSession(options);
+      result.session.agent.streamFunction = (_model, context) => {
+        calls.push(JSON.stringify(context.messages));
+        const step = calls.length;
+        const reply = fauxAssistantMessage(
+          step === 1
+            ? [
+                { type: 'toolCall', id: 'small', name: 'echo_fixture', arguments: {} },
+                { type: 'toolCall', id: 'large', name: 'large_fixture', arguments: {} },
+              ]
+            : 'Synthetic answer',
+          { stopReason: step === 1 ? 'toolUse' : 'stop' },
+        );
+        const message = {
+          ...reply,
+          usage: { ...reply.usage, input: window, totalTokens: window },
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: step === 1 ? 'toolUse' : 'stop', message });
+        return stream;
+      };
+      return result;
+    },
+  });
+  t.after(() => agent.dispose());
+  const session = await agent.open({
+    ...fakeExecution(randomUUID()),
+    restricted: true,
+    systemPrompt: 'Synthetic fixture instructions.',
+    workspace: recordingWorkspace().workspace,
+    runTool: async (_name, _params, run) => run(),
+    tools: [
+      {
+        name: 'echo_fixture',
+        description: 'Echo a synthetic word.',
+        parameters: Type.Object({}),
+        execute: async () => ({ content: [{ type: 'text' as const, text: 'hello' }] }),
+      },
+      {
+        name: 'large_fixture',
+        description: 'Return a large synthetic result.',
+        parameters: Type.Object({}),
+        execute: async () => ({
+          content: [{ type: 'text' as const, text: 'Synthetic start ' + 'x'.repeat(50_000) }],
+        }),
+      },
+    ],
+    shouldStop: () => false,
+    onEvent: () => {},
+  });
+  await session.prompt('Run the synthetic fixtures.', []);
+  await session.dispose();
+  const results = (
+    JSON.parse(calls.find((call) => call.includes('"role":"toolResult"'))!) as Array<{
+      role: string;
+      toolName?: string;
+      content: unknown;
+    }>
+  ).filter((message) => message.role === 'toolResult');
+  const small = JSON.stringify(results.find((message) => message.toolName === 'echo_fixture'));
+  const large = JSON.stringify(results.find((message) => message.toolName === 'large_fixture'));
+  assert.ok(small.includes('hello'), small);
+  assert.ok(!small.includes('workspaceFile'), small);
+  assert.ok(large.includes('workspaceFile'), large);
+  assert.ok(large.includes('Synthetic start'), large);
+});
+
 test('a discovered tool schema reduces the room for its next result', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-pi-discovered-tool-overhead-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -8638,6 +9007,14 @@ test('a browser tool or a guide loads the tools that go with it', async (t) => {
   const url = 'https://people.example.test/in/synthetic';
   const browsing = { tools: browserTools, loads: ['sign_in', 'pay'] };
   for (const { calls, tools, loads } of [
+    {
+      tools: [...browserTools, 'browser_run'],
+      loads: ['nod_browser', 'sign_in', 'pay'],
+      calls: [
+        ['nod_tool_search', { query: 'browser_run', limit: 1 }],
+        ['browser_run', { code: 'return await page.title()' }],
+      ],
+    },
     {
       ...browsing,
       calls: [
@@ -9490,6 +9867,26 @@ test('the live line shows a model retry and the text before a tool call while th
         send({ role: 'assistant', content: 'Partial synthetic update.' });
         return response.end();
       }
+      if (requests === 5) {
+        send({
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'fixture-loop',
+              type: 'function',
+              function: { name: 'bash', arguments: '{' },
+            },
+          ],
+        });
+        for (const size of [2500, 2000])
+          send({ tool_calls: [{ index: 0, function: { arguments: ' '.repeat(size) } }] });
+        send({
+          tool_calls: [{ index: 0, function: { arguments: '"command":"fixture-must-not-run"}' } }],
+        });
+        send({}, 'tool_calls');
+        return response.end('data: [DONE]\n\n');
+      }
       if (requests > 3) {
         send({ role: 'assistant', content: 'The synthetic notes are read.' });
         send({}, 'stop');
@@ -9567,6 +9964,24 @@ test('the live line shows a model retry and the text before a tool call while th
   assert.equal(released, 'step');
   assert.equal(scripts.filter((script) => script.includes('fixture-read-notes')).length, 1);
   assert.equal(requests, 4);
+  await assert.rejects(
+    runtime.runTurn({
+      ...context(directory),
+      sessionId: 'fixture-live-line',
+      turnId: randomUUID(),
+      prompt: 'Test the interrupted tool stream.',
+    }),
+    InvalidToolCallsError,
+  );
+  assert.equal(requests, 5);
+  assert.ok(!scripts.some((script) => script.includes('fixture-must-not-run')));
+  await runtime.runTurn({
+    ...context(directory),
+    sessionId: 'fixture-live-line',
+    turnId: randomUUID(),
+    prompt: 'Read the next synthetic request.',
+  });
+  assert.equal(requests, 6);
   assert.equal(exposedTools.has('set_status'), false);
   assert.ok(emitted.find(([type]) => type === 'retry')?.[1].includes(definition.choice.name));
 });
@@ -10981,7 +11396,11 @@ test('LM Studio servers list tool-trained chat models with their loaded context 
                   type: 'llm',
                   max_context_length: 262144,
                   loaded_instances: [{ config: { context_length: 65536 } }],
-                  capabilities: { vision: true, trained_for_tool_use: true },
+                  capabilities: {
+                    vision: true,
+                    trained_for_tool_use: true,
+                    reasoning: { allowed_options: ['off', 'low', 'medium'] },
+                  },
                 },
                 { key: 'fixture/embed', type: 'embedding', max_context_length: 2048 },
                 {
@@ -11014,6 +11433,7 @@ test('LM Studio servers list tool-trained chat models with their loaded context 
       ['fixture/unlisted', false, 128_000, `http://127.0.0.1:${port}/v1`],
     ],
   );
+  assert.deepEqual(definitions[0].choice.efforts, ['off', 'low', 'medium']);
   ollamaVersion = true;
   const aliased = await createPiModelBackend().catalog('compatible', 'api_key', {
     type: 'endpoint',
@@ -11289,7 +11709,7 @@ test('native account catalogs never send a provider key to a different service o
           );
         const [allowed, unavailable] = await backend.catalog(provider, 'api_key');
         const data = [
-          { id: allowed.choice.id },
+          { id: allowed.choice.id, reasoning: { supported_efforts: ['none', 'low'] } },
           { id: unavailable.choice.id, active: false },
           { id: 'models/../../private' },
         ];
@@ -11299,6 +11719,8 @@ test('native account catalogs never send a provider key to a different service o
     const models = await backend.catalog(provider, 'api_key', { type: 'api_key', key });
     assert.equal(models.length, 1);
     assert.equal(models[0].spec.provider, provider);
+    if (models[0].spec.api === 'openai-completions')
+      assert.deepEqual(models[0].choice.efforts, ['off', 'low'], provider);
     for (status of [401, 403, 429, 503, 307]) {
       await assert.rejects(
         backend.catalog(provider, 'api_key', { type: 'api_key', key }),
@@ -15221,6 +15643,87 @@ test('Bifrost models take prices and long-input prices from the Bifrost price sh
   });
   sheet = '<html>';
   assert.deepEqual(Object.values(await costs()), Array(listed.length).fill([0, false]));
+});
+
+test('gateways use the model catalog for missing levels and respect explicit limits', async () => {
+  const backend = createPiModelBackend({
+    fetch: async (url) => {
+      if (String(url).endsWith('/key')) return Response.json({ data: {} });
+      if (String(url) === 'https://getbifrost.ai/datasheet')
+        return Response.json({
+          'vertex_ai/fixture': {
+            provider: 'vertex_ai',
+            supports_reasoning: true,
+            supports_xhigh_reasoning_effort: true,
+          },
+          'gateway/limited': { reasoning_effort_levels: ['none', 'medium', 'high'] },
+          'gateway/disabled': { supports_reasoning: true },
+          'gateway/restricted': { supports_reasoning: true },
+        });
+      if (!String(url).endsWith('/v1/models')) return new Response(null, { status: 404 });
+      const data = [
+        { id: 'anthropic/claude-opus-5-5' },
+        { id: 'nested/google/gemini-4-argon-20261201' },
+        { id: 'gateway/limited', reasoning: { supported_efforts: ['none', 'low'] } },
+        { id: 'gateway/disabled', reasoning: { supported_efforts: [] } },
+        { id: 'gateway/restricted', supported_parameters: ['tools'] },
+        { id: 'vertex/fixture' },
+      ];
+      return Response.json({
+        data: data.map((entry) => ({
+          name: entry.id,
+          context_length: 32768,
+          ...(!String(url).startsWith('http://127.') && {
+            supported_parameters: ['tools', 'reasoning_effort'],
+          }),
+          architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+          pricing: { prompt: 0, completion: 0 },
+          ...entry,
+        })),
+      });
+    },
+  });
+  for (const provider of ['bifrost', 'compatible', 'openrouter', 'hostinger'] as const) {
+    const credential =
+      provider === 'bifrost' || provider === 'compatible'
+        ? { type: 'endpoint' as const, url: 'http://127.0.0.1:1/v1' }
+        : { type: 'api_key' as const, key: 'fixture-router-key' };
+    const models = await backend.catalog(provider, 'api_key', credential);
+    assert.deepEqual(
+      models.map(({ choice }) => defaultEffort(choice)),
+      ['medium', 'medium', 'low', 'off', 'off', provider === 'compatible' ? 'off' : 'medium'],
+      provider,
+    );
+    if (provider === 'bifrost') assert.ok(models.at(-1)!.choice.efforts.includes('xhigh'));
+    const sent: unknown[] = [];
+    for (const definition of models.slice(0, 4)) {
+      const effort = defaultEffort(definition.choice);
+      const { runtime, model } = await createPiModelRuntime({
+        provider,
+        method: 'api_key',
+        definition,
+        effort,
+        read: async () => credential,
+      });
+      const result = await runtime.completeSimple(
+        model,
+        { messages: [{ role: 'user', content: 'Finish the synthetic task.', timestamp: 1 }] },
+        {
+          reasoning: effort === 'off' ? undefined : effort,
+          fetch: async (input, init) => {
+            const request = new Request(input, init);
+            assert.equal(request.url, definition.spec.baseUrl + '/chat/completions');
+            const body = JSON.parse(String(init?.body));
+            assert.equal(body.model, definition.choice.id);
+            sent.push(provider === 'openrouter' ? body.reasoning?.effort : body.reasoning_effort);
+            return reply({ role: 'assistant', content: 'Done.' });
+          },
+        },
+      );
+      assert.equal(result.stopReason, 'stop', result.errorMessage);
+    }
+    assert.deepEqual(sent, ['medium', 'medium', 'low', undefined], provider);
+  }
 });
 
 test('new and saved Ollama models keep the effort value the server reads', async (t) => {

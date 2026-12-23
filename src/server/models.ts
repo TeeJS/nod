@@ -112,6 +112,24 @@ const pricingInput = z.strictObject({
     .nullable(),
 });
 
+const imagesInput = z.strictObject({
+  modelId: z.string().min(1).max(200),
+  images: z.boolean().nullable(),
+});
+
+function applyImages(model: ModelDefinition, images: boolean | undefined) {
+  const detected = model.choice.detectedImages ?? model.choice.images;
+  if (images === undefined) {
+    delete model.choice.ownerImages;
+    delete model.choice.detectedImages;
+  } else {
+    model.choice.ownerImages = images;
+    model.choice.detectedImages = detected;
+  }
+  model.choice.images = images ?? detected;
+  model.spec.input = model.choice.images ? ['text', 'image'] : ['text'];
+}
+
 function applyPricing(model: ModelDefinition, pricing: ModelChoice['ownerPricing']) {
   if (pricing) model.choice.ownerPricing = pricing;
   else delete model.choice.ownerPricing;
@@ -119,17 +137,18 @@ function applyPricing(model: ModelDefinition, pricing: ModelChoice['ownerPricing
     typeof pricing === 'object' ? pricing : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-function keepPricing(previous: ModelRecord | undefined, models: ModelDefinition[]) {
+function keepOwnerChoices(previous: ModelRecord | undefined, models: ModelDefinition[]) {
   if (previous?.provider !== 'compatible') return models;
   const overrides = new Map(
     previous.models
-      .filter((model) => model.choice.ownerPricing)
+      .filter((model) => model.choice.ownerPricing || model.choice.ownerImages !== undefined)
       .map((model) => [model.choice.id, model]),
   );
   for (const model of models) {
     const old = overrides.get(model.choice.id);
-    if (old && old.spec.baseUrl === model.spec.baseUrl)
-      applyPricing(model, old.choice.ownerPricing);
+    if (!old || old.spec.baseUrl !== model.spec.baseUrl) continue;
+    if (old.choice.ownerPricing) applyPricing(model, old.choice.ownerPricing);
+    if (old.choice.ownerImages !== undefined) applyImages(model, old.choice.ownerImages);
   }
   return models;
 }
@@ -164,7 +183,7 @@ export interface WorkOrigin {
 const workNames = {
   task: 'This task',
   schedule: 'This schedule',
-  lane: 'Schedules and work Nod starts on its own',
+  lane: 'Schedules and tasks',
 } as const;
 
 export function endpointAddress(address: string) {
@@ -1079,7 +1098,7 @@ export function createModelService(options: {
         provider,
         method,
         label: connectionLabel(provider, method, value),
-        models: working ? previous.models : keepPricing(previous, definitions),
+        models: working ? previous.models : keepOwnerChoices(previous, definitions),
         managed,
         status: working ? 'connected' : status,
         requestFailures: previous?.requestFailures,
@@ -1091,28 +1110,25 @@ export function createModelService(options: {
       if (!previous) state.connections.push(row);
       if (state.selection && duplicates.some((item) => item.id === state.selection!.connectionId))
         state.selection = { ...state.selection, connectionId: row.id };
-      selectDefault(state, row);
+      selectDefault(state, row, previous?.models);
       return row.id;
     }, signal);
     await reload();
     return saved;
   }
-  function selectDefault(state: ModelState, row: ModelRecord) {
+  function selectDefault(state: ModelState, row: ModelRecord, previous?: ModelDefinition[]) {
     const { provider, method, models: definitions, id, managed, status } = row;
     const choices = definitions.map((model) => model.choice);
-    const selected = state.selection;
-    const choice = choices.find((model) => model.id === selected?.modelId);
-    if (
-      selected?.connectionId === id &&
-      choice?.efforts.length &&
-      !choice.efforts.includes(selected.effort)
-    )
-      selected.effort = lightestEffort(choice.efforts);
-    for (const route of Object.values(state.routes)) {
+    for (const route of [state.selection, ...Object.values(state.routes), ...state.backups]) {
       if (!route || route === 'light' || route.connectionId !== id) continue;
-      const routed = choices.find((model) => model.id === route.modelId);
-      if (routed?.efforts.length && !routed.efforts.includes(route.effort))
-        route.effort = lightestEffort(routed.efforts);
+      const choice = choices.find((model) => model.id === route.modelId);
+      if (!choice?.efforts.length) continue;
+      if (route.effort === 'off') {
+        const before = previous?.find((model) => model.choice.id === route.modelId)?.choice.efforts;
+        if (before?.length === 1 && before[0] === 'off') route.effort = defaultEffort(choice);
+      }
+      if (!state.backups.includes(route) && !choice.efforts.includes(route.effort))
+        route.effort = lightestEffort(choice.efforts);
     }
     const configuredModel =
       managed && options.bootstrap?.provider === provider ? options.bootstrap.model : undefined;
@@ -1132,6 +1148,22 @@ export function createModelService(options: {
       };
       state.selectionSet = true;
     }
+  }
+  async function changeCompatibleModel(
+    id: string,
+    modelId: string,
+    change: (model: ModelDefinition) => void,
+  ) {
+    await store.change((state) => {
+      const row = state.connections.find((item) => item.id === id);
+      const model = row?.models.find((item) => item.choice.id === modelId);
+      if (row?.provider !== 'compatible' || row.status !== 'connected' || !model)
+        throw new ConnectionError(
+          'This OpenAI-compatible model is unavailable. Refresh its models.',
+        );
+      change(model);
+    });
+    await reload();
   }
   async function updateCatalog(id: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -1160,10 +1192,10 @@ export function createModelService(options: {
       if (!row || JSON.stringify(row) !== previous)
         throw new ConnectionError('This model connection changed. Refresh its models again.');
       signal?.throwIfAborted();
-      row.models = keepPricing(row, definitions);
+      row.models = keepOwnerChoices(row, definitions);
       row.status = 'connected';
       row.label = connectionLabel(row.provider, row.method, value);
-      selectDefault(state, row);
+      selectDefault(state, row, snapshot.models);
     }, signal);
     if (snapshot.managed) managedIssues.delete(snapshot.provider);
     await reload();
@@ -1827,16 +1859,12 @@ export function createModelService(options: {
     ) {
       if (pricing && pricing !== 'free' && !boundedPrice(pricing))
         throw new ConnectionError('Enter a positive rate or choose Free / included.');
-      await store.change((state) => {
-        const row = state.connections.find((item) => item.id === id);
-        const model = row?.models.find((item) => item.choice.id === modelId);
-        if (row?.provider !== 'compatible' || row.status !== 'connected' || !model)
-          throw new ConnectionError(
-            'This OpenAI-compatible model is unavailable. Refresh its models.',
-          );
-        applyPricing(model, pricing ?? undefined);
-      });
-      await reload();
+      await changeCompatibleModel(id, modelId, (model) =>
+        applyPricing(model, pricing ?? undefined),
+      );
+    },
+    async setModelImages(id: string, modelId: string, images: boolean | null) {
+      await changeCompatibleModel(id, modelId, (model) => applyImages(model, images ?? undefined));
     },
     hasApiKey(provider: ModelProvider) {
       return Boolean(apiKeyConnection(provider));
@@ -1996,6 +2024,14 @@ export function createModelService(options: {
           async (request) => {
             const { modelId, pricing } = pricingInput.parse(request.body);
             await service.setModelPricing(z.uuid().parse(request.params.id), modelId, pricing);
+            return service.view();
+          },
+        );
+        routes.put<{ Params: { id: string } }>(
+          '/api/models/connections/:id/images',
+          async (request) => {
+            const { modelId, images } = imagesInput.parse(request.body);
+            await service.setModelImages(z.uuid().parse(request.params.id), modelId, images);
             return service.view();
           },
         );

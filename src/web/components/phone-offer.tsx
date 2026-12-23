@@ -4,7 +4,8 @@ import { analyticsForCurrentSession, observeAnalyticsView } from '../lib/analyti
 import { errorMessage, post } from '../lib/api';
 import { navigate } from '../lib/navigation';
 import { ChoiceBadge, ChoiceCopy } from './choice';
-import { ChevronRight } from './common-icons';
+import { ChevronRight } from '../ui/common-icons';
+import './phone-offer.css';
 
 const names: Record<ChannelProvider, string> = { telegram: 'Telegram', whatsapp: 'WhatsApp' };
 
@@ -23,10 +24,15 @@ export function PhoneOfferCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const root = useRef<HTMLElement>(null);
+  const trigger = offer.trigger ?? 'schedule';
+  const title =
+    trigger === 'first_answer'
+      ? 'Message Nod from your phone too?'
+      : 'Get the result on your phone too?';
   useEffect(() => {
     if (!root.current) return;
-    return observeAnalyticsView(root.current, viewKey, 'phone_offer_viewed', { path });
-  }, [path, viewKey]);
+    return observeAnalyticsView(root.current, viewKey, 'phone_offer_viewed', { path, trigger });
+  }, [path, trigger, viewKey]);
   async function answer(choice: ChannelProvider | 'not_now') {
     if (busy) return;
     const capture = analyticsForCurrentSession();
@@ -34,7 +40,7 @@ export function PhoneOfferCard({
     setError('');
     try {
       await post('/api/phone-offer', { choice });
-      capture('phone_offer_answered', { choice, path });
+      capture('phone_offer_answered', { choice, path, trigger });
       onAnswered?.();
       if (choice !== 'not_now') navigate(`/channels?connect=${choice}`);
     } catch (cause) {
@@ -52,7 +58,7 @@ export function PhoneOfferCard({
     >
       <div className="choice-card-heading">
         <div id={`${id}-question`} className="choice-card-title">
-          Get the result on your phone too?
+          {title}
         </div>
       </div>
       <div className="choice-card-list" role="group" aria-labelledby={`${id}-question`}>
