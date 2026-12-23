@@ -2,8 +2,9 @@ name: Stack images
 
 # TeeJS addition (not part of n8n-io/nod). Builds n8n's own self-host images
 # from the latest upstream release tag, plus the patches in stack/, in this order:
-# claude-code.patch (Claude Code sign-in on the server) and reads-images.patch
-# (owner choice for image input on OpenAI-compatible models). It pushes them to
+# claude-code.patch (Claude Code sign-in on the server), reads-images.patch
+# (owner choice for image input on OpenAI-compatible models) and
+# second-claude.patch (a second Claude account and one-year tokens). It pushes them to
 # ghcr.io/teejs/nod-* as :latest, for the Compose stack in stack/compose.yaml. If
 # a new release no longer accepts a patch, the build fails at "Apply the patches"
 # instead of publishing.
@@ -81,12 +82,12 @@ jobs:
           path: fork
           sparse-checkout: stack
 
-      # reads-images.patch is generated on top of claude-code.patch, so the order matters.
+      # Each patch is generated on top of the ones before it, so the order matters.
       - name: Apply the patches
         if: steps.release.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          for patch in claude-code reads-images; do
+          for patch in claude-code reads-images second-claude; do
             git -C upstream apply --check "../fork/stack/$patch.patch" || { echo "stack/$patch.patch no longer applies to ${{ steps.release.outputs.tag }}. Regenerate it against that release." >&2; exit 1; }
             git -C upstream apply "../fork/stack/$patch.patch"
           done

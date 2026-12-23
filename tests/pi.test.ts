@@ -16728,6 +16728,16 @@ if (args[0] === 'auth' && args[1] === 'status') {
   const marker = process.env.FAKE_CLAUDE_MARKER;
   const base = JSON.parse(process.env.FAKE_CLAUDE_STATUS || '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fixture@example.com","subscriptionType":"max"}');
   if (marker && fs.existsSync(marker)) { base.loggedIn = true; base.authMethod = 'claude.ai'; base.apiProvider = 'firstParty'; base.email = 'fixture@example.com'; }
+  const profile = process.env.CLAUDE_CONFIG_DIR;
+  if (profile) {
+    const status = process.env.CLAUDE_CODE_OAUTH_TOKEN === 'fixture-plan-token'
+      ? { loggedIn: true, authMethod: 'oauth_token', apiProvider: 'firstParty' }
+      : fs.existsSync(profile + '/.credentials.json')
+        ? { ...base, email: 'second@example.com' }
+        : { loggedIn: false, authMethod: 'none' };
+    console.log(JSON.stringify(status));
+    process.exit(0);
+  }
   console.log(JSON.stringify(base));
   process.exit(0);
 }
@@ -17065,8 +17075,11 @@ test(
     const previousPath = process.env.NOD_CLAUDE_PATH;
     const previousStatus = process.env.FAKE_CLAUDE_STATUS;
     const previousMarker = process.env.FAKE_CLAUDE_MARKER;
+    const previousToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     process.env.NOD_CLAUDE_PATH = command;
     t.after(async () => {
+      if (previousToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN = previousToken;
       if (previousPath === undefined) delete process.env.NOD_CLAUDE_PATH;
       else process.env.NOD_CLAUDE_PATH = previousPath;
       if (previousStatus === undefined) delete process.env.FAKE_CLAUDE_STATUS;
@@ -17081,6 +17094,38 @@ test(
     assert.equal(credential.type, 'claude_cli');
     assert.equal(credential.type === 'claude_cli' && credential.email, 'fixture@example.com');
     assert.equal(credential.type === 'claude_cli' && credential.plan, 'max');
+    const profile = join(directory, 'profile');
+    await mkdir(profile);
+    const profileLogin = join(directory, 'profile-login-marker');
+    process.env.FAKE_CLAUDE_MARKER = profileLogin;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-plan-token';
+    await assert.rejects(
+      claudeSignIn({ signal: controller.signal, configDir: profile }),
+      (error: Error) =>
+        error instanceof ModelAuthError && Object(error.cause).reason === 'claude_logged_out',
+    );
+    await writeFile(join(profile, '.credentials.json'), '{}');
+    const second = await (
+      await claudeSignIn({ signal: controller.signal, configDir: profile })
+    ).result;
+    assert.deepEqual(second.type === 'claude_cli' && [second.email, second.configDir], [
+      'second@example.com',
+      profile,
+    ]);
+    await rm(join(profile, '.credentials.json'));
+    await writeFile(
+      join(profile, 'settings.json'),
+      JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-plan-token' } }),
+    );
+    const tokened = await (
+      await claudeSignIn({ signal: controller.signal, configDir: profile })
+    ).result;
+    assert.deepEqual(tokened.type === 'claude_cli' && [tokened.email, tokened.configDir], [
+      undefined,
+      profile,
+    ]);
+    assert.equal(existsSync(profileLogin), false);
+    delete process.env.FAKE_CLAUDE_MARKER;
     const reconnectMarker = join(directory, 'reconnect-marker');
     process.env.FAKE_CLAUDE_MARKER = reconnectMarker;
     const connected = await claudeSignIn({ signal: controller.signal });

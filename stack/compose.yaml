@@ -4,6 +4,7 @@
 #   - build: lines replaced by images from ghcr.io/teejs (built by .github/workflows/stack-images.yml)
 #   - the server image includes Claude Code (stack/claude-code.patch); its login is kept in
 #     /mnt/user/appdata/nod/server-home. Sign in once: docker exec -it <server container> claude auth login
+#     A second account lives in server-home/.claude-2 (stack/second-claude.patch); see stack/README.md.
 #   - the Docker gateway script is baked into nod-runtime instead of mounted from disk
 #   - no digest on postgres:17-alpine
 #   - the Caddy (https) service removed: NPM Plus does HTTPS

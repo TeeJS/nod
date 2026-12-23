@@ -8,13 +8,14 @@ The charter is [PROJECT.md](PROJECT.md).
 
 ## Files
 
-| File | What it is |
-|---|---|
-| `compose.yaml` | The stack. Goes into the stack's compose editor. |
-| `.env` | The real settings and secrets. Not in git; it exists only on T.J.'s PC at `D:\Github\nod\stack\.env`. Goes into the stack's env editor. |
-| `.env.example` | The same settings with the secrets blank, saying where each value comes from. |
-| `claude-code.patch` | Claude Code sign-in on the server. |
-| `reads-images.patch` | **Reads images** choice for OpenAI-compatible models. Applied after `claude-code.patch`. |
+| File                  | What it is                                                                                                                              |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `compose.yaml`        | The stack. Goes into the stack's compose editor.                                                                                        |
+| `.env`                | The real settings and secrets. Not in git; it exists only on T.J.'s PC at `D:\Github\nod\stack\.env`. Goes into the stack's env editor. |
+| `.env.example`        | The same settings with the secrets blank, saying where each value comes from.                                                           |
+| `claude-code.patch`   | Claude Code sign-in on the server.                                                                                                      |
+| `reads-images.patch`  | **Reads images** choice for OpenAI-compatible models. Applied after `claude-code.patch`.                                                |
+| `second-claude.patch` | A second Claude account, and one-year tokens for either account. Applied last.                                                          |
 
 ## Install (once)
 
@@ -63,6 +64,46 @@ If an update fails because the stack's layout changed upstream, compare n8n's `d
 ## Images on LiteLLM models
 
 Nod can't tell from LiteLLM whether a model reads images. In Nod open **Settings → Models**, open the **…** menu beside **OpenAI-compatible**, select **Reads images**, choose the model, set **Yes** and **Save**.
+
+## Claude accounts
+
+Each Claude account has its own folder in `/mnt/user/appdata/nod/server-home`: `.claude` for the first and `.claude-2` for the second. A folder is signed in either by a login or by a one-year token. A token wins when a folder has both.
+
+Run these in the Unraid terminal on AI-SERVER, with the stack running.
+
+**Sign in with a login** (ends after a while, then run it again). It prints a link; open it in a browser signed in to that Claude account and paste the code back.
+
+First account:
+
+```sh
+docker exec -it nod-server-1 claude auth login
+```
+
+Second account:
+
+```sh
+docker exec -it -e CLAUDE_CONFIG_DIR=/home/node/.claude-2 nod-server-1 claude auth login
+```
+
+**Sign in with a one-year token.** First make the token on a PC: run `claude setup-token`, approve it in a browser signed in to that Claude account, and copy the token it prints. Then run the command for that account here. It asks for the token without showing it and keeps any other settings in the file.
+
+First account:
+
+```sh
+read -rsp 'Paste the token, then press Enter: ' T; echo; printf '%s\n' "$T" | docker exec -i nod-server-1 node -e 'const fs=require("fs"),d=process.argv[1],f=d+"/settings.json";let s={};try{s=JSON.parse(fs.readFileSync(f,"utf8"))}catch{}s.env={...s.env,CLAUDE_CODE_OAUTH_TOKEN:fs.readFileSync(0,"utf8").trim()};fs.mkdirSync(d,{recursive:true,mode:0o700});fs.writeFileSync(f,JSON.stringify(s,null,2)+"\n",{mode:0o600});console.log("Saved "+f)' /home/node/.claude; unset T
+```
+
+Second account:
+
+```sh
+read -rsp 'Paste the token, then press Enter: ' T; echo; printf '%s\n' "$T" | docker exec -i nod-server-1 node -e 'const fs=require("fs"),d=process.argv[1],f=d+"/settings.json";let s={};try{s=JSON.parse(fs.readFileSync(f,"utf8"))}catch{}s.env={...s.env,CLAUDE_CODE_OAUTH_TOKEN:fs.readFileSync(0,"utf8").trim()};fs.mkdirSync(d,{recursive:true,mode:0o700});fs.writeFileSync(f,JSON.stringify(s,null,2)+"\n",{mode:0o600});console.log("Saved "+f)' /home/node/.claude-2; unset T
+```
+
+**Connect it in Nod.** Open **Settings → Models**, click **Add**, choose **Anthropic**, then **Sign in with Claude** for the first account or **Sign in with another Claude account** for the second. To carry on when one plan runs out, pick a model from the other account beside **Backup**.
+
+A first account that was connected with a login shows "signed in to a different account" after it gets a token. Remove that connection in Nod and add it again.
+
+With a token, Claude Code reports no email address, so the second account is listed as **Second Claude account**.
 
 ## Change the access token
 
