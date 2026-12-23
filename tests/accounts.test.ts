@@ -6095,15 +6095,19 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       (model) => model.choice.id === 'claude-opus-5-5',
     );
     let finishSignIn!: (value: import('../src/ports/models.ts').ModelCredential) => void;
+    const profiles: (string | undefined)[] = [];
     const owner = await f.create('fixture-claude-signin', {
       ...f.backend,
       catalog: async () => definitions,
-      signIn: async () => ({
-        state: 'fixture-claude-state',
-        result: new Promise<import('../src/ports/models.ts').ModelCredential>((resolve) => {
-          finishSignIn = resolve;
-        }),
-      }),
+      signIn: async ({ configDir }) => {
+        profiles.push(configDir);
+        return {
+          state: `fixture-claude-state-${profiles.length}`,
+          result: new Promise<import('../src/ports/models.ts').ModelCredential>((resolve) => {
+            finishSignIn = resolve;
+          }),
+        };
+      },
     });
     const app = Fastify();
     owner.register(app);
@@ -6141,6 +6145,32 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(row?.method, 'subscription');
     assert.equal(row?.label, 'fixture-claude@example.com');
     assert.equal(row?.status, 'connected');
+    const another = await app.inject({
+      method: 'POST',
+      url: '/api/models/oauth',
+      payload: { provider: 'anthropic', another: true },
+    });
+    assert.equal(another.statusCode, 200, another.body);
+    assert.deepEqual(profiles, [undefined, '~/.claude-2']);
+    finishSignIn({
+      type: 'claude_cli',
+      accountId: 'fixture-claude-account',
+      configDir: '~/.claude-2',
+      checkedAt: Date.now(),
+    });
+    for (
+      let attempt = 0;
+      attempt < 200 && owner.signInStatus(another.json().attempt).status !== 'connected';
+      attempt++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(owner.signInStatus(another.json().attempt).status, 'connected');
+    assert.equal(
+      owner.view().connections.filter((connection) => connection.provider === 'anthropic').length,
+      2,
+    );
+    await assert.rejects(owner.start('anthropic', row!.id, true));
+    assert.equal(profiles.length, 2);
   });
 
   test('classification uses the same Anthropic workspace and refuses unsupported connection types', async (t) => {

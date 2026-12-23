@@ -266,6 +266,15 @@ export function resolveClaudeCli(
   return fallback;
 }
 
+function savedToken(file: string) {
+  try {
+    const value = Object(JSON.parse(readFileSync(file, 'utf8'))).env?.CLAUDE_CODE_OAUTH_TOKEN;
+    return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function claudeChildEnv(configDir?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env))
@@ -298,6 +307,9 @@ export function claudeChildEnv(configDir?: string): NodeJS.ProcessEnv {
   const selected = raw && home && raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
   if (selected && home && join(selected) !== join(home, '.claude'))
     env.CLAUDE_CONFIG_DIR = selected;
+  const folder = selected ?? (home && join(home, '.claude'));
+  const token = folder && savedToken(join(folder, 'settings.json'));
+  if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
   Object.assign(env, {
     CLAUDE_CODE_ENTRYPOINT: 'nod',
     CLAUDE_CODE_DISABLE_ARTIFACT: '1',
@@ -385,6 +397,7 @@ function planCredential(status: AuthStatus, configDir?: string): ClaudeCliCreden
 export async function claudeSignIn(input: {
   signal: AbortSignal;
   previous?: ModelCredential;
+  configDir?: string;
 }): Promise<{ state: string; result: Promise<ModelCredential> }> {
   const command = resolveClaudeCli();
   if (!command)
@@ -398,7 +411,7 @@ export async function claudeSignIn(input: {
     );
   const state = randomBytes(32).toString('base64url');
   const previous = input.previous?.type === 'claude_cli' ? input.previous : undefined;
-  const configDir = previous?.configDir;
+  const configDir = previous ? previous.configDir : input.configDir;
   const status = previous ? undefined : await readAuthStatus(command, configDir);
   if (
     status?.loggedIn &&
@@ -406,6 +419,14 @@ export async function claudeSignIn(input: {
     (status.apiProvider ?? 'firstParty') === 'firstParty'
   )
     return { state, result: Promise.resolve(planCredential(status, configDir)) };
+  if (!previous && configDir) {
+    if (status?.loggedIn) planCredential(status, configDir);
+    throw new ModelAuthError(
+      `Claude Code is not signed in for the folder ${configDir}. On the computer that runs Nod, run \`claude auth login\` with CLAUDE_CONFIG_DIR set to that folder, or save a \`claude setup-token\` token in its settings.json, then connect again.`,
+      false,
+      { cause: { reason: 'claude_logged_out' } },
+    );
+  }
   const result = new Promise<ModelCredential>((resolve, reject) => {
     const child = claudeSpawn(command, ['auth', 'login', '--claudeai'], {
       env: claudeChildEnv(configDir),

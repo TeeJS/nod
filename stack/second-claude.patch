@@ -1,0 +1,209 @@
+diff --git a/src/ports/models.ts b/src/ports/models.ts
+index c5d684fe..6b2252f7 100644
+--- a/src/ports/models.ts
++++ b/src/ports/models.ts
+@@ -103,6 +103,7 @@ export interface ModelBackend {
+     signal: AbortSignal;
+     hostId: string;
+     previous?: ModelCredential;
++    configDir?: string;
+   }): Promise<{
+     url?: string;
+     state: string;
+diff --git a/src/providers/pi/claude-cli.ts b/src/providers/pi/claude-cli.ts
+index 56035e42..5b9111ac 100644
+--- a/src/providers/pi/claude-cli.ts
++++ b/src/providers/pi/claude-cli.ts
+@@ -266,6 +266,15 @@ export function resolveClaudeCli(
+   return fallback;
+ }
+ 
++function savedToken(file: string) {
++  try {
++    const value = Object(JSON.parse(readFileSync(file, 'utf8'))).env?.CLAUDE_CODE_OAUTH_TOKEN;
++    return typeof value === 'string' && value.trim() ? value.trim() : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
+ export function claudeChildEnv(configDir?: string): NodeJS.ProcessEnv {
+   const env: NodeJS.ProcessEnv = { ...process.env };
+   for (const key of Object.keys(env))
+@@ -298,6 +307,9 @@ export function claudeChildEnv(configDir?: string): NodeJS.ProcessEnv {
+   const selected = raw && home && raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
+   if (selected && home && join(selected) !== join(home, '.claude'))
+     env.CLAUDE_CONFIG_DIR = selected;
++  const folder = selected ?? (home && join(home, '.claude'));
++  const token = folder && savedToken(join(folder, 'settings.json'));
++  if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
+   Object.assign(env, {
+     CLAUDE_CODE_ENTRYPOINT: 'nod',
+     CLAUDE_CODE_DISABLE_ARTIFACT: '1',
+@@ -385,6 +397,7 @@ function planCredential(status: AuthStatus, configDir?: string): ClaudeCliCreden
+ export async function claudeSignIn(input: {
+   signal: AbortSignal;
+   previous?: ModelCredential;
++  configDir?: string;
+ }): Promise<{ state: string; result: Promise<ModelCredential> }> {
+   const command = resolveClaudeCli();
+   if (!command)
+@@ -398,7 +411,7 @@ export async function claudeSignIn(input: {
+     );
+   const state = randomBytes(32).toString('base64url');
+   const previous = input.previous?.type === 'claude_cli' ? input.previous : undefined;
+-  const configDir = previous?.configDir;
++  const configDir = previous ? previous.configDir : input.configDir;
+   const status = previous ? undefined : await readAuthStatus(command, configDir);
+   if (
+     status?.loggedIn &&
+@@ -406,6 +419,14 @@ export async function claudeSignIn(input: {
+     (status.apiProvider ?? 'firstParty') === 'firstParty'
+   )
+     return { state, result: Promise.resolve(planCredential(status, configDir)) };
++  if (!previous && configDir) {
++    if (status?.loggedIn) planCredential(status, configDir);
++    throw new ModelAuthError(
++      `Claude Code is not signed in for the folder ${configDir}. On the computer that runs Nod, run \`claude auth login\` with CLAUDE_CONFIG_DIR set to that folder, or save a \`claude setup-token\` token in its settings.json, then connect again.`,
++      false,
++      { cause: { reason: 'claude_logged_out' } },
++    );
++  }
+   const result = new Promise<ModelCredential>((resolve, reject) => {
+     const child = claudeSpawn(command, ['auth', 'login', '--claudeai'], {
+       env: claudeChildEnv(configDir),
+diff --git a/src/providers/pi/models.ts b/src/providers/pi/models.ts
+index d77e3a23..eeab5d90 100644
+--- a/src/providers/pi/models.ts
++++ b/src/providers/pi/models.ts
+@@ -708,9 +708,15 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
+     return [definition({ ...model, baseUrl: credential.url })];
+   }
+   return {
+-    async signIn({ provider: signInProvider, signal: requestedSignal, hostId, previous }) {
++    async signIn({
++      provider: signInProvider,
++      signal: requestedSignal,
++      hostId,
++      previous,
++      configDir,
++    }) {
+       if (signInProvider === 'anthropic')
+-        return claudeSignIn({ signal: requestedSignal, previous });
++        return claudeSignIn({ signal: requestedSignal, previous, configDir });
+       const controller = new AbortController();
+       const signal = AbortSignal.any([requestedSignal, controller.signal]);
+       const refused = (message: string, reason: string) =>
+diff --git a/src/server/models.ts b/src/server/models.ts
+index 7570f36b..ce00c219 100644
+--- a/src/server/models.ts
++++ b/src/server/models.ts
+@@ -278,6 +278,8 @@ export function modelKeyCredential(
+   return { type: 'azure', url, key, model: settings.model, deployment };
+ }
+ 
++const claudeSecondProfile = '~/.claude-2';
++
+ function sameAccount(
+   row: ModelRecord,
+   provider: ModelProvider,
+@@ -302,7 +304,8 @@ function connectionLabel(provider: ModelProvider, method: ModelMethod, value: Mo
+     return `OpenAI · ${openAIRegions[value.region]}`;
+   if (provider === 'anthropic' && value.type === 'api_key' && value.workspaceId)
+     return value.workspaceId;
+-  if (value.type === 'claude_cli') return value.email ?? 'Claude account';
++  if (value.type === 'claude_cli')
++    return value.email ?? (value.configDir ? 'Second Claude account' : 'Claude account');
+   if (value.type === 'oauth') return value.email ?? 'ChatGPT account';
+   if (value.type === 'endpoint') return new URL(value.url).host;
+   if (value.type === 'bedrock') return value.region;
+@@ -1297,10 +1300,10 @@ export function createModelService(options: {
+       : complete(callback));
+     return attempt?.provider;
+   }
+-  function start(provider: SignInModelProvider, connectionId?: string) {
++  function start(provider: SignInModelProvider, connectionId?: string, another = false) {
+     const capture = snapshotAnalytics(analytics);
+     const result = starting
+-      .then(() => begin(provider, connectionId))
++      .then(() => begin(provider, connectionId, another))
+       .catch((error) => {
+         if (!closed && capture)
+           connectionChanged(
+@@ -1318,8 +1321,12 @@ export function createModelService(options: {
+     starting = result.catch(() => {});
+     return result;
+   }
+-  async function begin(provider: SignInModelProvider, connectionId?: string) {
++  async function begin(provider: SignInModelProvider, connectionId?: string, another = false) {
+     if (closed) throw new ConnectionError('Model connections have stopped.');
++    if (another && (provider !== 'anthropic' || connectionId))
++      throw new ConnectionError(
++        'Another account can be added only for a new Claude plan connection.',
++      );
+     await checkStorage();
+     const saved = await store.read();
+     await reload();
+@@ -1356,6 +1363,7 @@ export function createModelService(options: {
+               signal: controller.signal,
+               hostId: saved.hostId,
+               previous: saved.connections.find((item) => item.id === row?.id)?.credential,
++              ...(another ? { configDir: claudeSecondProfile } : {}),
+             })
+           : backend.authorize({
+               provider,
+@@ -2047,10 +2055,11 @@ export function createModelService(options: {
+             .object({
+               provider: z.enum(['openai', 'anthropic', 'openrouter']),
+               connectionId: z.uuid().optional(),
++              another: z.boolean().optional(),
+             })
+             .strict()
+             .parse(request.body);
+-          return start(input.provider, input.connectionId);
++          return start(input.provider, input.connectionId, input.another);
+         });
+         routes.get<{ Params: { attempt: string } }>(
+           '/api/models/oauth/status/:attempt',
+diff --git a/src/web/components/models.tsx b/src/web/components/models.tsx
+index 97350e0b..ebf239f1 100644
+--- a/src/web/components/models.tsx
++++ b/src/web/components/models.tsx
+@@ -1268,6 +1268,16 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
+                           ? 'Sign in with Claude'
+                           : 'Sign in with OpenRouter'}
+                   </Button>
++                  {panel.provider === 'anthropic' && !panel.connectionId && (
++                    <Button
++                      type="button"
++                      variant="secondary"
++                      disabled={busy}
++                      onClick={() => void flow.connect('anthropic', undefined, true)}
++                    >
++                      Sign in with another Claude account
++                    </Button>
++                  )}
+                   <Button
+                     type="button"
+                     variant="ghost"
+diff --git a/src/web/hooks/use-models.ts b/src/web/hooks/use-models.ts
+index 6a15a1de..b897f139 100644
+--- a/src/web/hooks/use-models.ts
++++ b/src/web/hooks/use-models.ts
+@@ -246,7 +246,7 @@ export function useModelSignIn(
+       if (mounted.current) setPending(false);
+     }
+   }
+-  async function connect(provider: SignInModelProvider, connectionId?: string) {
++  async function connect(provider: SignInModelProvider, connectionId?: string, another = false) {
+     if (pending || signIn) return;
+     const desktop = desktopLinksAvailable();
+     const popup = desktop || provider === 'anthropic' ? null : window.open('about:blank', '_blank');
+@@ -257,6 +257,7 @@ export function useModelSignIn(
+       const response = await post<{ url?: string; attempt: string }>('/api/models/oauth', {
+         provider,
+         connectionId,
++        ...(another ? { another } : {}),
+       });
+       activeAttempt.current = response.attempt;
+       if (!mounted.current) {

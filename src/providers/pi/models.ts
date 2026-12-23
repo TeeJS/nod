@@ -708,9 +708,15 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
     return [definition({ ...model, baseUrl: credential.url })];
   }
   return {
-    async signIn({ provider: signInProvider, signal: requestedSignal, hostId, previous }) {
+    async signIn({
+      provider: signInProvider,
+      signal: requestedSignal,
+      hostId,
+      previous,
+      configDir,
+    }) {
       if (signInProvider === 'anthropic')
-        return claudeSignIn({ signal: requestedSignal, previous });
+        return claudeSignIn({ signal: requestedSignal, previous, configDir });
       const controller = new AbortController();
       const signal = AbortSignal.any([requestedSignal, controller.signal]);
       const refused = (message: string, reason: string) =>

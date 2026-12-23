@@ -278,6 +278,8 @@ export function modelKeyCredential(
   return { type: 'azure', url, key, model: settings.model, deployment };
 }
 
+const claudeSecondProfile = '~/.claude-2';
+
 function sameAccount(
   row: ModelRecord,
   provider: ModelProvider,
@@ -302,7 +304,8 @@ function connectionLabel(provider: ModelProvider, method: ModelMethod, value: Mo
     return `OpenAI · ${openAIRegions[value.region]}`;
   if (provider === 'anthropic' && value.type === 'api_key' && value.workspaceId)
     return value.workspaceId;
-  if (value.type === 'claude_cli') return value.email ?? 'Claude account';
+  if (value.type === 'claude_cli')
+    return value.email ?? (value.configDir ? 'Second Claude account' : 'Claude account');
   if (value.type === 'oauth') return value.email ?? 'ChatGPT account';
   if (value.type === 'endpoint') return new URL(value.url).host;
   if (value.type === 'bedrock') return value.region;
@@ -1297,10 +1300,10 @@ export function createModelService(options: {
       : complete(callback));
     return attempt?.provider;
   }
-  function start(provider: SignInModelProvider, connectionId?: string) {
+  function start(provider: SignInModelProvider, connectionId?: string, another = false) {
     const capture = snapshotAnalytics(analytics);
     const result = starting
-      .then(() => begin(provider, connectionId))
+      .then(() => begin(provider, connectionId, another))
       .catch((error) => {
         if (!closed && capture)
           connectionChanged(
@@ -1318,8 +1321,12 @@ export function createModelService(options: {
     starting = result.catch(() => {});
     return result;
   }
-  async function begin(provider: SignInModelProvider, connectionId?: string) {
+  async function begin(provider: SignInModelProvider, connectionId?: string, another = false) {
     if (closed) throw new ConnectionError('Model connections have stopped.');
+    if (another && (provider !== 'anthropic' || connectionId))
+      throw new ConnectionError(
+        'Another account can be added only for a new Claude plan connection.',
+      );
     await checkStorage();
     const saved = await store.read();
     await reload();
@@ -1356,6 +1363,7 @@ export function createModelService(options: {
               signal: controller.signal,
               hostId: saved.hostId,
               previous: saved.connections.find((item) => item.id === row?.id)?.credential,
+              ...(another ? { configDir: claudeSecondProfile } : {}),
             })
           : backend.authorize({
               provider,
@@ -2047,10 +2055,11 @@ export function createModelService(options: {
             .object({
               provider: z.enum(['openai', 'anthropic', 'openrouter']),
               connectionId: z.uuid().optional(),
+              another: z.boolean().optional(),
             })
             .strict()
             .parse(request.body);
-          return start(input.provider, input.connectionId);
+          return start(input.provider, input.connectionId, input.another);
         });
         routes.get<{ Params: { attempt: string } }>(
           '/api/models/oauth/status/:attempt',

@@ -103,6 +103,7 @@ export interface ModelBackend {
     signal: AbortSignal;
     hostId: string;
     previous?: ModelCredential;
+    configDir?: string;
   }): Promise<{
     url?: string;
     state: string;
