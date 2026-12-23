@@ -2,7 +2,7 @@
 
 TeeJS addition to this fork. Nothing in this folder comes from n8n, and none of n8n's files are changed.
 
-Nod runs on AI-SERVER (192.168.1.95) as one stack in the Unraid Compose UI (**Docker → Compose**). The images come from `ghcr.io/teejs/nod-*:latest`, built in GitHub by [`stack-images.yml`](../.github/workflows/stack-images.yml) from n8n's latest release. Nothing is built on the server and nothing is run from a terminal.
+Nod runs on AI-SERVER (192.168.1.95) as one stack in the Unraid Compose UI (**Docker → Compose**). The images come from `ghcr.io/teejs/nod-*:latest`, built in GitHub by [`stack-images.yml`](../.github/workflows/stack-images.yml) from n8n's latest release plus our patches. Nothing is built on the server and nothing is run from a terminal.
 
 The charter is [PROJECT.md](PROJECT.md).
 
@@ -13,6 +13,8 @@ The charter is [PROJECT.md](PROJECT.md).
 | `compose.yaml` | The stack. Goes into the stack's compose editor. |
 | `.env` | The real settings and secrets. Not in git; it exists only on T.J.'s PC at `D:\Github\nod\stack\.env`. Goes into the stack's env editor. |
 | `.env.example` | The same settings with the secrets blank, saying where each value comes from. |
+| `claude-code.patch` | Claude Code sign-in on the server. |
+| `reads-images.patch` | **Reads images** choice for OpenAI-compatible models. Applied after `claude-code.patch`. |
 
 ## Install (once)
 
@@ -57,6 +59,10 @@ The desktop app connects the same way: **Connect to a server**, then the address
 Each new version can change the database when it starts, and n8n calls Nod an early preview. Going back means restoring the appdata folders from a backup taken before the update.
 
 If an update fails because the stack's layout changed upstream, compare n8n's `deployment/self-host/compose.yaml` with `compose.yaml` here; the header of `compose.yaml` lists every intended difference.
+
+## Images on LiteLLM models
+
+Nod can't tell from LiteLLM whether a model reads images. In Nod open **Settings → Models**, open the **…** menu beside **OpenAI-compatible**, select **Reads images**, choose the model, set **Yes** and **Save**.
 
 ## Change the access token
 
