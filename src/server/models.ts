@@ -112,6 +112,24 @@ const pricingInput = z.strictObject({
     .nullable(),
 });
 
+const imagesInput = z.strictObject({
+  modelId: z.string().min(1).max(200),
+  images: z.boolean().nullable(),
+});
+
+function applyImages(model: ModelDefinition, images: boolean | undefined) {
+  const detected = model.choice.detectedImages ?? model.choice.images;
+  if (images === undefined) {
+    delete model.choice.ownerImages;
+    delete model.choice.detectedImages;
+  } else {
+    model.choice.ownerImages = images;
+    model.choice.detectedImages = detected;
+  }
+  model.choice.images = images ?? detected;
+  model.spec.input = model.choice.images ? ['text', 'image'] : ['text'];
+}
+
 function applyPricing(model: ModelDefinition, pricing: ModelChoice['ownerPricing']) {
   if (pricing) model.choice.ownerPricing = pricing;
   else delete model.choice.ownerPricing;
@@ -119,17 +137,18 @@ function applyPricing(model: ModelDefinition, pricing: ModelChoice['ownerPricing
     typeof pricing === 'object' ? pricing : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-function keepPricing(previous: ModelRecord | undefined, models: ModelDefinition[]) {
+function keepOwnerChoices(previous: ModelRecord | undefined, models: ModelDefinition[]) {
   if (previous?.provider !== 'compatible') return models;
   const overrides = new Map(
     previous.models
-      .filter((model) => model.choice.ownerPricing)
+      .filter((model) => model.choice.ownerPricing || model.choice.ownerImages !== undefined)
       .map((model) => [model.choice.id, model]),
   );
   for (const model of models) {
     const old = overrides.get(model.choice.id);
-    if (old && old.spec.baseUrl === model.spec.baseUrl)
-      applyPricing(model, old.choice.ownerPricing);
+    if (!old || old.spec.baseUrl !== model.spec.baseUrl) continue;
+    if (old.choice.ownerPricing) applyPricing(model, old.choice.ownerPricing);
+    if (old.choice.ownerImages !== undefined) applyImages(model, old.choice.ownerImages);
   }
   return models;
 }
@@ -1079,7 +1098,7 @@ export function createModelService(options: {
         provider,
         method,
         label: connectionLabel(provider, method, value),
-        models: working ? previous.models : keepPricing(previous, definitions),
+        models: working ? previous.models : keepOwnerChoices(previous, definitions),
         managed,
         status: working ? 'connected' : status,
         requestFailures: previous?.requestFailures,
@@ -1130,6 +1149,22 @@ export function createModelService(options: {
       state.selectionSet = true;
     }
   }
+  async function changeCompatibleModel(
+    id: string,
+    modelId: string,
+    change: (model: ModelDefinition) => void,
+  ) {
+    await store.change((state) => {
+      const row = state.connections.find((item) => item.id === id);
+      const model = row?.models.find((item) => item.choice.id === modelId);
+      if (row?.provider !== 'compatible' || row.status !== 'connected' || !model)
+        throw new ConnectionError(
+          'This OpenAI-compatible model is unavailable. Refresh its models.',
+        );
+      change(model);
+    });
+    await reload();
+  }
   async function updateCatalog(id: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const snapshot = (await store.read()).connections.find((item) => item.id === id);
@@ -1157,7 +1192,7 @@ export function createModelService(options: {
       if (!row || JSON.stringify(row) !== previous)
         throw new ConnectionError('This model connection changed. Refresh its models again.');
       signal?.throwIfAborted();
-      row.models = keepPricing(row, definitions);
+      row.models = keepOwnerChoices(row, definitions);
       row.status = 'connected';
       row.label = connectionLabel(row.provider, row.method, value);
       selectDefault(state, row, snapshot.models);
@@ -1824,16 +1859,12 @@ export function createModelService(options: {
     ) {
       if (pricing && pricing !== 'free' && !boundedPrice(pricing))
         throw new ConnectionError('Enter a positive rate or choose Free / included.');
-      await store.change((state) => {
-        const row = state.connections.find((item) => item.id === id);
-        const model = row?.models.find((item) => item.choice.id === modelId);
-        if (row?.provider !== 'compatible' || row.status !== 'connected' || !model)
-          throw new ConnectionError(
-            'This OpenAI-compatible model is unavailable. Refresh its models.',
-          );
-        applyPricing(model, pricing ?? undefined);
-      });
-      await reload();
+      await changeCompatibleModel(id, modelId, (model) =>
+        applyPricing(model, pricing ?? undefined),
+      );
+    },
+    async setModelImages(id: string, modelId: string, images: boolean | null) {
+      await changeCompatibleModel(id, modelId, (model) => applyImages(model, images ?? undefined));
     },
     hasApiKey(provider: ModelProvider) {
       return Boolean(apiKeyConnection(provider));
@@ -1993,6 +2024,14 @@ export function createModelService(options: {
           async (request) => {
             const { modelId, pricing } = pricingInput.parse(request.body);
             await service.setModelPricing(z.uuid().parse(request.params.id), modelId, pricing);
+            return service.view();
+          },
+        );
+        routes.put<{ Params: { id: string } }>(
+          '/api/models/connections/:id/images',
+          async (request) => {
+            const { modelId, images } = imagesInput.parse(request.body);
+            await service.setModelImages(z.uuid().parse(request.params.id), modelId, images);
             return service.view();
           },
         );

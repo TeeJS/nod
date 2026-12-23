@@ -131,6 +131,16 @@ Refreshing the model list keeps your choice for the same model on that connectio
 Your choice doesn't change what the provider charges. If you enter low rates or mark a paid model as free, your bill can exceed Nod's limits.
 :::
 
+## Let a model read images
+
+Nod detects image support on Ollama and LM Studio. Other servers, such as LiteLLM, don't report it, so Nod treats their models as text only. To change that, open **Settings → Models**, open the **…** menu beside **OpenAI-compatible**, select **Reads images** and choose the model.
+
+- **Automatic** is the default and uses what Nod detects.
+- Choose **Yes** if the model accepts images. If it can't, requests with images fail.
+- Choose **No** to stop Nod from sending images to the model.
+
+Refreshing the model list keeps your choice for the same model on that connection. Switch back to **Automatic** to remove it.
+
 ## Set the server in `.env`
 
 In a source install or self-hosted server, you can set the model server in `.env` instead of in the app. It then shows in **Models**, but you can't remove it there. Remove `OPENAI_COMPATIBLE_BASE_URL` to remove this connection.

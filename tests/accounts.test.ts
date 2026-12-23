@@ -7016,6 +7016,51 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.deepEqual(reset.spec.cost, zero);
   });
 
+  test('the owner choice for reading images survives reload and restart, and Automatic restores it', async (t) => {
+    const f = await fixture(t);
+    const backend = {
+      ...f.backend,
+      catalog: async () =>
+        [false, true].map((images) => {
+          const id = images ? 'fixture-vision' : 'fixture-local';
+          return {
+            choice: { id, name: id, efforts: ['off' as const], images, contextWindow: 8192 },
+            spec: { id, provider: 'compatible', input: images ? ['text', 'image'] : ['text'] },
+          };
+        }),
+    };
+    const ownerId = 'fixture-owner-images';
+    const owner = await f.create(ownerId, backend);
+    const id = await owner.addEndpoint('http://127.0.0.1:11434/v1');
+    const reads = async (service: typeof owner, modelId: string) => {
+      const selection = { connectionId: id, modelId, effort: 'off' as const };
+      const { definition } = await service.resolve(false, selection);
+      return [definition.choice.images, (definition.spec as { input: string[] }).input];
+    };
+    const yes = [true, ['text', 'image']];
+    const no = [false, ['text']];
+
+    await owner.setModelImages(id, 'fixture-local', true);
+    await owner.setModelImages(id, 'fixture-vision', false);
+    assert.deepEqual(await reads(owner, 'fixture-local'), yes);
+    assert.deepEqual(await reads(owner, 'fixture-vision'), no);
+
+    await owner.refreshCatalog(id);
+    const saved = await f.create(ownerId, backend);
+    assert.deepEqual(await reads(saved, 'fixture-local'), yes);
+    assert.deepEqual(await reads(saved, 'fixture-vision'), no);
+
+    await saved.setModelImages(id, 'fixture-local', false);
+    await saved.setModelImages(id, 'fixture-local', true);
+    const stranger = await f.create('fixture-other-owner', backend);
+    await assert.rejects(stranger.setModelImages(id, 'fixture-local', false));
+    await saved.setModelImages(id, 'fixture-local', null);
+    await saved.setModelImages(id, 'fixture-vision', null);
+    const reset = await f.create(ownerId, backend);
+    assert.deepEqual(await reads(reset, 'fixture-local'), no);
+    assert.deepEqual(await reads(reset, 'fixture-vision'), yes);
+  });
+
   test('OpenAI-compatible servers connect from Models or server settings, and keep their key out of storage', async (t) => {
     const f = await fixture(t);
     const { createServer } = await import('node:http');

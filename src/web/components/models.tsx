@@ -459,6 +459,13 @@ type ModelPanel =
       model: ModelChoice;
       dirty: boolean;
     }
+  | {
+      type: 'images';
+      provider: 'compatible';
+      connection: ModelConnection;
+      model: ModelChoice;
+      dirty: boolean;
+    }
   | { type: 'connect'; provider: ModelProvider; connectionId?: string };
 
 const priceFields = [
@@ -586,6 +593,89 @@ function ModelPricingForm({
         </Button>
         <Button type="submit" disabled={models.busy || !panel.dirty}>
           Save pricing
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function ModelImagesForm({
+  panel,
+  setPanel,
+  models,
+}: {
+  panel: Extract<ModelPanel, { type: 'images' }>;
+  setPanel(panel: ModelPanel | null): void;
+  models: ReturnType<typeof useModels>;
+}) {
+  const { connection, model } = panel;
+  const saved = model.ownerImages;
+  const [mode, setMode] = useState<'automatic' | 'yes' | 'no'>(
+    saved === undefined ? 'automatic' : saved ? 'yes' : 'no',
+  );
+  function back() {
+    models.setError('');
+    setPanel(null);
+  }
+  return (
+    <form
+      className="model-key-form"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (
+          await models.change(`/api/models/connections/${connection.id}/images`, 'PUT', {
+            modelId: model.id,
+            images: mode === 'automatic' ? null : mode === 'yes',
+          })
+        )
+          back();
+      }}
+    >
+      <Field label="Model" hint={connectionName(connection)}>
+        <Select
+          className="input"
+          options={connection.models.map(({ id, name }) => ({ value: id, label: name }))}
+          value={model.id}
+          disabled={models.busy || panel.dirty}
+          onValueChange={(id) => {
+            const next = connection.models.find((item) => item.id === id);
+            if (next) setPanel({ ...panel, model: next });
+          }}
+        />
+      </Field>
+      <Field label="Reads images">
+        <Select
+          className="input"
+          options={[
+            { value: 'automatic', label: 'Automatic' },
+            { value: 'yes', label: 'Yes' },
+            { value: 'no', label: 'No' },
+          ]}
+          value={mode}
+          disabled={models.busy}
+          onValueChange={(value) => {
+            setMode(value);
+            setPanel({ ...panel, dirty: true });
+          }}
+        />
+      </Field>
+      <p className="model-key-note">
+        {mode === 'yes'
+          ? 'Nod sends images to this model. If it can’t read them, those requests fail.'
+          : mode === 'no'
+            ? 'Nod doesn’t send images to this model.'
+            : saved === undefined
+              ? model.images
+                ? 'Nod detected that this model reads images.'
+                : 'Nod didn’t detect image support for this model.'
+              : 'Remove your override and use what Nod detects.'}
+      </p>
+      <div className="model-dialog-actions">
+        <Button type="button" variant="secondary" disabled={models.busy} onClick={back}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={models.busy || !panel.dirty}>
+          Save
         </Button>
       </div>
     </form>
@@ -769,7 +859,7 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
   const keyProvider = panel?.type === 'connect' ? panel.provider : null;
   const busy = models.busy || flow.pending || !!flow.signIn;
   const formDirty = Boolean(
-    (panel?.type === 'pricing' && panel.dirty) ||
+    (panel && 'dirty' in panel && panel.dirty) ||
     key.trim() ||
     (url.trim() && url.trim() !== localServerAddress) ||
     Object.values(settings).some((value) => value.trim()),
@@ -1012,24 +1102,28 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
                       connection.status === 'connected' &&
                       connection.models.length > 0
                     )
-                      actions.push({
-                        label: 'Pricing',
-                        run: () => {
-                          const selected =
-                            data.selection?.connectionId === connection.id
-                              ? connection.models.find(
-                                  (item) => item.id === data.selection?.modelId,
-                                )
-                              : undefined;
-                          setPanel({
-                            type: 'pricing',
-                            provider: 'compatible',
-                            connection,
-                            model: selected ?? connection.models[0]!,
-                            dirty: false,
-                          });
-                        },
-                      });
+                      for (const [type, label] of [
+                        ['pricing', 'Pricing'],
+                        ['images', 'Reads images'],
+                      ] as const)
+                        actions.push({
+                          label,
+                          run: () => {
+                            const selected =
+                              data.selection?.connectionId === connection.id
+                                ? connection.models.find(
+                                    (item) => item.id === data.selection?.modelId,
+                                  )
+                                : undefined;
+                            setPanel({
+                              type,
+                              provider: 'compatible',
+                              connection,
+                              model: selected ?? connection.models[0]!,
+                              dirty: false,
+                            });
+                          },
+                        });
                     actions.push(
                       connection.managed
                         ? {
@@ -1099,9 +1193,11 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
                 ? `Connect ${modelProviderNames[panel.provider]}`
                 : panel?.type === 'pricing'
                   ? 'Model pricing'
-                  : panelProvider
-                    ? modelProviderNames[panelProvider]
-                    : 'Providers'}
+                  : panel?.type === 'images'
+                    ? 'Image input'
+                    : panelProvider
+                      ? modelProviderNames[panelProvider]
+                      : 'Providers'}
           </DialogTitle>
           {panel?.type === 'providers' && (
             <>
@@ -1138,6 +1234,14 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
           )}
           {panel?.type === 'pricing' && (
             <ModelPricingForm
+              key={panel.model.id}
+              panel={panel}
+              setPanel={setPanel}
+              models={models}
+            />
+          )}
+          {panel?.type === 'images' && (
+            <ModelImagesForm
               key={panel.model.id}
               panel={panel}
               setPanel={setPanel}
@@ -1326,7 +1430,11 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
       <AlertDialog open={discard} onOpenChange={setDiscard}>
         <DialogContent aria-describedby={`${keyErrorId}-discard`} className="model-discard-dialog">
           <DialogTitle>
-            {panel?.type === 'pricing' ? 'Discard pricing changes?' : 'Discard connection details?'}
+            {panel?.type === 'pricing'
+              ? 'Discard pricing changes?'
+              : panel?.type === 'images'
+                ? 'Discard image input changes?'
+                : 'Discard connection details?'}
           </DialogTitle>
           <p id={`${keyErrorId}-discard`} className="model-intro">
             These details haven’t been saved.

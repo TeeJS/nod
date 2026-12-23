@@ -91,6 +91,8 @@ export interface ModelChoice {
   name: string;
   efforts: ModelEffort[];
   images: boolean;
+  ownerImages?: boolean;
+  detectedImages?: boolean;
   audio?: boolean;
   textModelName?: string;
   contextWindow: number;
